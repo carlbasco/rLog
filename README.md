@@ -8,45 +8,41 @@ It provides two modes backed by the same core engine and guardrails:
 
 ## Installation
 
-**Prerequisites:**
-- [Go 1.26+](https://go.dev/dl/) (use the latest `1.26.x` patch release to pick up stdlib security fixes)
-- OpenSSH client (`ssh` and `ssh-keygen`, built into modern Linux, macOS, and Windows)
+**Prerequisite:** OpenSSH client (`ssh` and `ssh-keygen`, built into modern Linux, macOS, and Windows).
 
-### Option 1: `go install` (recommended)
-```bash
-git clone https://github.com/carlbasco/rLog.git
-cd rLog
-go install ./cmd/rlog
-```
-This installs `rlog` (`rlog.exe` on Windows) into Go's bin directory:
-- Linux / macOS: `~/go/bin` — if not already on `PATH`, add `export PATH="$HOME/go/bin:$PATH"` to `~/.bashrc` or `~/.zshrc`
-- Windows: `%USERPROFILE%\go\bin` — if not already on `PATH`, add it under **Environment Variables -> User variables -> Path**
+### Option 1: Download prebuilt binary (no Go required)
 
-### Option 2: Build manually and add to `PATH`
+Download the binary for your OS from the [Releases](https://github.com/carlbasco/rLog/releases) page:
+
+- **Windows:** Download `rlog-windows-amd64.exe` (or `arm64`), rename it to `rlog.exe`, move it to a folder on `PATH` (e.g. `C:\tools`), and add that folder under **Environment Variables -> User variables -> Path**.
+- **Linux:**
+  ```bash
+  chmod +x rlog-linux-amd64
+  sudo mv rlog-linux-amd64 /usr/local/bin/rlog
+  ```
+- **macOS:**
+  ```bash
+  chmod +x rlog-darwin-arm64   # or rlog-darwin-amd64 for Intel
+  sudo mv rlog-darwin-arm64 /usr/local/bin/rlog
+  ```
+
+### Option 2: Build from source (requires Go 1.26+)
 
 #### Linux / macOS
 ```bash
 git clone https://github.com/carlbasco/rLog.git
 cd rLog
-go build -o rlog ./cmd/rlog
-sudo mv rlog /usr/local/bin/rlog   # already on PATH
-# Or move to ~/.local/bin/rlog and add: export PATH="$HOME/.local/bin:$PATH"
+go install ./cmd/rlog
 ```
+This installs `rlog` to `~/go/bin`. If not already on `PATH`, add `export PATH="$HOME/go/bin:$PATH"` to `~/.bashrc` or `~/.zshrc`.
 
 #### Windows (PowerShell)
 ```powershell
 git clone https://github.com/carlbasco/rLog.git
 cd rLog
-go build -o rlog.exe ./cmd/rlog
-New-Item -ItemType Directory -Force C:\tools | Out-Null
-Move-Item rlog.exe C:\tools\rlog.exe
+go install ./cmd/rlog
 ```
-Add `C:\tools` to your `PATH` (**Edit the system environment variables -> Environment Variables -> User variables -> Path -> Edit -> New -> `C:\tools`**), then open a new terminal.
-
-### Cross-compile for Windows from Linux / macOS
-```bash
-GOOS=windows GOARCH=amd64 go build -o rlog.exe ./cmd/rlog
-```
+This installs `rlog.exe` to `%USERPROFILE%\go\bin`. If not already on `PATH`, add `%USERPROFILE%\go\bin` under **Environment Variables -> User variables -> Path** and open a new terminal.
 
 Verify from any directory:
 ```bash
