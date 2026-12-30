@@ -140,7 +140,10 @@ If you add `/usr/local/bin/rlog-shell`, allow only the read-only binaries `rlog`
 
 `rlog` does **not** support storing plaintext passwords or passphrases in `config.yaml`.
 
-If a legacy server forbids SSH key authentication:
-1. Do not hardcode the password in `config.yaml`, scripts, or environment variables committed to git.
-2. Retrieve the password at runtime from your OS credential store (**Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service**) or a secret manager.
-3. Prefer enabling SSH keys for a dedicated read-only user whenever you control the server.
+If a legacy server forbids SSH key authentication, run:
+```bash
+rlog add --auth vault
+```
+This verifies host key trust, checks the password once, stores it in your OS credential store (**Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service**), and writes `use_keyring: true` to `config.yaml`.
+
+Prefer enabling SSH keys for a dedicated read-only user whenever you control the server.

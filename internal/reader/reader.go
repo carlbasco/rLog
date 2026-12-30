@@ -2,6 +2,7 @@ package reader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -26,8 +27,24 @@ const (
 	maxGrepContext     = 5
 )
 
+// RemoteError wraps a redacted remote command failure safe to surface in MCP.
+type RemoteError struct {
+	Msg string
+}
+
+func (e *RemoteError) Error() string {
+	return e.Msg
+}
+
+func IsRemoteError(err error) bool {
+	var re *RemoteError
+	return errors.As(err, &re)
+}
+
 type HostInfo struct {
 	Name         string   `json:"name"`
+	User         string   `json:"user,omitempty"`
+	AllowedUsers []string `json:"allowed_users,omitempty"`
 	AllowedPaths []string `json:"allowed_paths"`
 	AllowedUnits []string `json:"allowed_units,omitempty"`
 }
@@ -43,6 +60,7 @@ type ReadResult struct {
 
 type ListRequest struct {
 	Host  string `json:"host" jsonschema:"Configured host alias"`
+	User  string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Dir   string `json:"dir,omitempty" jsonschema:"Remote directory inside allowed_paths (defaults to first allowed path)"`
 	Glob  string `json:"glob,omitempty" jsonschema:"Optional filename glob filter (e.g. *.log)"`
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of entries to return (default 100)"`
@@ -50,25 +68,29 @@ type ListRequest struct {
 
 type TailRequest struct {
 	Host  string `json:"host" jsonschema:"Configured host alias"`
+	User  string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
 	Lines int    `json:"lines,omitempty" jsonschema:"Number of trailing lines (default 100)"`
 }
 
 type HeadRequest struct {
 	Host  string `json:"host" jsonschema:"Configured host alias"`
+	User  string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
 	Lines int    `json:"lines,omitempty" jsonschema:"Number of leading lines (default 100)"`
 }
 
 type ReadRequest struct {
 	Host  string `json:"host" jsonschema:"Configured host alias"`
+	User  string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
 	Start int    `json:"start" jsonschema:"1-indexed start line number"`
-	End   int    `json:"end" jsonschema:"1-indexed inclusive end line number"`
+	End   int    `json:"end,omitempty" jsonschema:"Optional 1-indexed inclusive end line number"`
 }
 
 type GrepRequest struct {
 	Host         string `json:"host" jsonschema:"Configured host alias"`
+	User         string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Path         string `json:"path" jsonschema:"Absolute remote log file path (.gz uses zgrep)"`
 	Pattern      string `json:"pattern" jsonschema:"Search pattern"`
 	IgnoreCase   bool   `json:"ignore_case,omitempty" jsonschema:"Case-insensitive match"`
@@ -79,6 +101,7 @@ type GrepRequest struct {
 
 type JournalRequest struct {
 	Host     string `json:"host" jsonschema:"Configured host alias"`
+	User     string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Unit     string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
 	Lines    int    `json:"lines,omitempty" jsonschema:"Number of journal entries (default 100)"`
 	Since    string `json:"since,omitempty" jsonschema:"Optional journalctl --since expression"`
@@ -87,10 +110,12 @@ type JournalRequest struct {
 
 type StatusRequest struct {
 	Host string `json:"host" jsonschema:"Configured host alias"`
+	User string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 }
 
 type ServiceStatusRequest struct {
 	Host string `json:"host" jsonschema:"Configured host alias"`
+	User string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
 	Unit string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
 }
 
@@ -115,6 +140,8 @@ func (r *Reader) Hosts() []HostInfo {
 		h := r.Cfg.Hosts[name]
 		out = append(out, HostInfo{
 			Name:         name,
+			User:         h.User,
+			AllowedUsers: append([]string(nil), h.AllowedUsers...),
 			AllowedPaths: append([]string(nil), h.AllowedPaths...),
 			AllowedUnits: append([]string(nil), h.AllowedUnits...),
 		})
@@ -122,9 +149,23 @@ func (r *Reader) Hosts() []HostInfo {
 	return out
 }
 
+func (r *Reader) resolveHost(alias, requestedUser string) (config.HostConfig, error) {
+	hostCfg, err := policy.ValidateHost(r.Cfg, alias)
+	if err != nil {
+		return config.HostConfig{}, err
+	}
+	user, err := policy.ValidateUser(hostCfg, requestedUser)
+	if err != nil {
+		return config.HostConfig{}, err
+	}
+	hostCfg.Alias = alias
+	hostCfg.User = user
+	return hostCfg, nil
+}
+
 func (r *Reader) List(ctx context.Context, req ListRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "ls", req.Dir, 0, false, err, start)
 		return ReadResult{}, err
@@ -168,7 +209,7 @@ func (r *Reader) List(ctx context.Context, req ListRequest) (ReadResult, error) 
 
 func (r *Reader) Tail(ctx context.Context, req TailRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "tail", req.Path, 0, false, err, start)
 		return ReadResult{}, err
@@ -190,7 +231,7 @@ func (r *Reader) Tail(ctx context.Context, req TailRequest) (ReadResult, error) 
 
 func (r *Reader) Head(ctx context.Context, req HeadRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "head", req.Path, 0, false, err, start)
 		return ReadResult{}, err
@@ -212,7 +253,7 @@ func (r *Reader) Head(ctx context.Context, req HeadRequest) (ReadResult, error) 
 
 func (r *Reader) Read(ctx context.Context, req ReadRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "read", req.Path, 0, false, err, start)
 		return ReadResult{}, err
@@ -256,7 +297,7 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (ReadResult, error) 
 
 func (r *Reader) Grep(ctx context.Context, req GrepRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "grep", req.Path, 0, false, err, start)
 		return ReadResult{}, err
@@ -306,7 +347,7 @@ func (r *Reader) Grep(ctx context.Context, req GrepRequest) (ReadResult, error) 
 
 func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "journal", req.Unit, 0, false, err, start)
 		return ReadResult{}, err
@@ -345,7 +386,7 @@ func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, e
 // separately so server-side ForceCommand wrappers can allowlist each exact literal.
 func (r *Reader) Status(ctx context.Context, req StatusRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "status", "system", 0, false, err, start)
 		return ReadResult{}, err
@@ -403,7 +444,7 @@ func (r *Reader) Status(ctx context.Context, req StatusRequest) (ReadResult, err
 
 func (r *Reader) ServiceStatus(ctx context.Context, req ServiceStatusRequest) (ReadResult, error) {
 	start := time.Now()
-	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
 		r.recordAudit(req.Host, "service", req.Unit, 0, false, err, start)
 		return ReadResult{}, err
@@ -525,7 +566,7 @@ func (r *Reader) recordAudit(host, op, target string, bytes int, truncated bool,
 func (r *Reader) remoteCmdError(op string, res sshclient.RunResult) error {
 	msg := strings.TrimSpace(res.Stderr)
 	if msg == "" {
-		return fmt.Errorf("%s failed with exit code %d", op, res.ExitCode)
+		return &RemoteError{Msg: fmt.Sprintf("%s failed with exit code %d", op, res.ExitCode)}
 	}
 	if r.Redactor != nil {
 		msg, _ = r.Redactor.Redact(msg)
@@ -533,7 +574,7 @@ func (r *Reader) remoteCmdError(op string, res sshclient.RunResult) error {
 	if len(msg) > 256 {
 		msg = msg[:256]
 	}
-	return fmt.Errorf("%s failed (exit %d): %s", op, res.ExitCode, msg)
+	return &RemoteError{Msg: fmt.Sprintf("%s failed (exit %d): %s", op, res.ExitCode, msg)}
 }
 
 func filterListOutput(stdout, glob string, limit int) string {

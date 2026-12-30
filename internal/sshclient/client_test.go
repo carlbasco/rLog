@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"rlog/internal/config"
+	"rlog/internal/vault"
 )
 
 func TestReadLimited(t *testing.T) {
@@ -68,5 +69,36 @@ func TestNativeRunnerErrorHidesPaths(t *testing.T) {
 	}
 	if strings.Contains(pub, "/super/secret/known_hosts") {
 		t.Errorf("PublicMessage leaked known_hosts path: %q", pub)
+	}
+}
+
+func TestBuildAuthMethodsWithVault(t *testing.T) {
+	store := vault.NewMemoryStore()
+	if err := store.Set("prod", "logreader", "vault-secret-pw"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	host := config.HostConfig{
+		Alias:      "prod",
+		User:       "logreader",
+		UseKeyring: true,
+	}
+	methods, _, err := buildAuthMethods(host, time.Second, store)
+	if err != nil {
+		t.Fatalf("buildAuthMethods failed: %v", err)
+	}
+	if len(methods) != 2 {
+		t.Fatalf("expected 2 auth methods (password + keyboard-interactive), got %d", len(methods))
+	}
+
+	// Missing credential must return sanitized ClientError.
+	missingHost := config.HostConfig{
+		Alias:      "missing",
+		User:       "logreader",
+		UseKeyring: true,
+	}
+	if _, _, err = buildAuthMethods(missingHost, time.Second, store); err == nil {
+		t.Fatal("expected error for missing vault credential")
+	} else if pub, ok := PublicMessage(err); !ok || pub != "OS vault credential could not be loaded (run \"rlog add --auth vault\")" {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

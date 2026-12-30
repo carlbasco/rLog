@@ -113,6 +113,27 @@ func ValidateUnit(hostCfg config.HostConfig, unit string) (string, error) {
 	return "", &PolicyError{Msg: fmt.Sprintf("unit %q is not in allowed_units", unit)}
 }
 
+func ValidateUser(hostCfg config.HostConfig, requested string) (string, error) {
+	if requested == "" {
+		return hostCfg.User, nil
+	}
+	if err := rejectControlChars(requested, "user"); err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(requested, "-") || strings.ContainsAny(requested, " \t") {
+		return "", &PolicyError{Msg: fmt.Sprintf("invalid user %q", requested)}
+	}
+	if requested == hostCfg.User {
+		return requested, nil
+	}
+	for _, allowed := range hostCfg.AllowedUsers {
+		if requested == allowed {
+			return requested, nil
+		}
+	}
+	return "", &PolicyError{Msg: fmt.Sprintf("user %q is not in allowed_users", requested)}
+}
+
 func ValidateGlob(glob string) error {
 	if glob == "" {
 		return nil

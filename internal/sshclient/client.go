@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"rlog/internal/config"
+	"rlog/internal/vault"
 )
 
 // ClientError wraps an SSH transport error with a sanitized PublicMsg safe to
@@ -53,9 +54,9 @@ type Dispatcher struct {
 	SysSSH *SysSSHRunner
 }
 
-func NewDispatcher(connectTimeout time.Duration) *Dispatcher {
+func NewDispatcher(connectTimeout time.Duration, vaultStore vault.Store) *Dispatcher {
 	return &Dispatcher{
-		Native: &NativeRunner{ConnectTimeout: connectTimeout},
+		Native: &NativeRunner{ConnectTimeout: connectTimeout, Vault: vaultStore},
 		SysSSH: &SysSSHRunner{ConnectTimeout: connectTimeout},
 	}
 }

@@ -13,10 +13,15 @@ import (
 	"rlog/internal/sshclient"
 )
 
-const (
-	serverName    = "rlog"
-	serverVersion = "0.1.0"
-)
+const serverName = "rlog"
+
+var serverVersion = "dev"
+
+func SetVersion(v string) {
+	if v != "" {
+		serverVersion = v
+	}
+}
 
 type emptyInput struct{}
 
@@ -163,7 +168,7 @@ func jsonOK(v any) *mcp.CallToolResult {
 func toolError(err error) *mcp.CallToolResult {
 	var msg string
 	switch {
-	case policy.IsPolicyError(err):
+	case policy.IsPolicyError(err), reader.IsRemoteError(err):
 		msg = err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		msg = "remote command timed out"

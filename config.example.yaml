@@ -1,9 +1,15 @@
-# Copy this file to your OS config directory (outside any git repo or workspace):
-#   Linux / macOS: ~/.config/rlog/config.yaml
-#   Windows:       %APPDATA%\rlog\config.yaml
+# Store config.yaml in your OS config directory (outside any git repo or workspace):
+#   Linux:   ~/.config/rlog/config.yaml
+#   macOS:   ~/Library/Application Support/rlog/config.yaml
+#   Windows: %APPDATA%\rlog\config.yaml
+#
+# Config lookup order:
+#   1. --config <path>
+#   2. RLOG_CONFIG env var
+#   3. OS user config directory
 #
 # Do NOT store passwords, private keys, or passphrases in this file.
-# See SSH_SETUP.md to configure SSH keys and ssh-agent.
+# Use "rlog add" to onboard servers automatically (SSH keys by default, or --auth vault for OS keyring).
 
 defaults:
   connect_timeout: 5s
@@ -12,6 +18,8 @@ defaults:
   max_bytes: 65536 # 64 KB cap per call
   redact_secrets: true
   # audit_log: ~/.config/rlog/audit.log # optional JSONL audit log file (off by default)
+  # allowed_paths: # optional global fallback (fail closed if unset everywhere)
+  #   - /var/{host}/logs
 
 # Patterns may optionally use a named group (?P<prefix>...) to keep the key/prefix
 # visible and redact only the value. Plain (...) groups redact the entire match.
@@ -21,23 +29,42 @@ redact_patterns:
   - 'AKIA[0-9A-Z]{16}'
   - '-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)'
 
-hosts:
-  prod-api:
+# Reusable profiles avoid repeating hostname, user, key_path, allowed_paths, and allowed_units.
+# {host} expands to the host alias; {user} expands to the host's user.
+profiles:
+  shared-box:
     hostname: 10.0.1.20
     port: 22
-    user: logreader # dedicated read-only user on remote host
-    key_path: ~/.ssh/id_ed25519
+    key_path: ~/.ssh/rlog_ed25519
     use_agent: true
     known_hosts: ~/.ssh/known_hosts
     allowed_paths:
-      - /var/log/nginx
-      - /srv/api/logs
-    allowed_units: # allowlist for journalctl
+      - /var/{user}/logs
+    allowed_units:
       - nginx.service
-      - api.service
 
+hosts:
+  box-web:
+    profile: shared-box
+    user: web # -> /var/web/logs
+
+  box-billing:
+    profile: shared-box
+    user: billing # -> /var/billing/logs
+
+  # Optional OS credential vault fallback (Windows Credential Manager / macOS Keychain / Linux Secret Service)
+  # Add credentials via: rlog add --auth vault
+  legacy-box:
+    hostname: 10.0.2.15
+    port: 22
+    user: logreader
+    use_keyring: true
+    allowed_paths:
+      - /var/log
+
+  # Or delegate to local `ssh` binary (~/.ssh/config, ProxyJump)
   staging:
-    use_system_ssh: true # delegates to local `ssh` binary (~/.ssh/config, ProxyJump)
+    use_system_ssh: true
     ssh_alias: staging-box
     allowed_paths:
       - /var/log

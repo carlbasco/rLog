@@ -112,6 +112,27 @@ func TestValidateUnit(t *testing.T) {
 	}
 }
 
+func TestValidateUser(t *testing.T) {
+	h := testHost()
+	h.AllowedUsers = []string{"appuser"}
+
+	if got, err := ValidateUser(h, ""); err != nil || got != "logreader" {
+		t.Fatalf("empty user = (%q, %v), want (logreader, nil)", got, err)
+	}
+	if got, err := ValidateUser(h, "logreader"); err != nil || got != "logreader" {
+		t.Fatalf("default user = (%q, %v), want (logreader, nil)", got, err)
+	}
+	if got, err := ValidateUser(h, "appuser"); err != nil || got != "appuser" {
+		t.Fatalf("allowed user = (%q, %v), want (appuser, nil)", got, err)
+	}
+	if _, err := ValidateUser(h, "root"); !IsPolicyError(err) {
+		t.Fatalf("expected PolicyError for root, got %v", err)
+	}
+	if _, err := ValidateUser(h, "-root"); !IsPolicyError(err) {
+		t.Fatalf("expected PolicyError for leading dash, got %v", err)
+	}
+}
+
 func TestValidatePriorityAndGlob(t *testing.T) {
 	if err := ValidatePriority("err"); err != nil {
 		t.Errorf("unexpected error for err: %v", err)

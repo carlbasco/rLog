@@ -17,6 +17,7 @@ import (
 )
 
 type mockCall struct {
+	user     string
 	cmd      string
 	maxBytes int64
 }
@@ -26,8 +27,8 @@ type mockRunner struct {
 	fn    func(cmd string, maxBytes int64) (sshclient.RunResult, error)
 }
 
-func (m *mockRunner) Run(_ context.Context, _ config.HostConfig, cmd string, maxBytes int64) (sshclient.RunResult, error) {
-	m.calls = append(m.calls, mockCall{cmd: cmd, maxBytes: maxBytes})
+func (m *mockRunner) Run(_ context.Context, host config.HostConfig, cmd string, maxBytes int64) (sshclient.RunResult, error) {
+	m.calls = append(m.calls, mockCall{user: host.User, cmd: cmd, maxBytes: maxBytes})
 	return m.fn(cmd, maxBytes)
 }
 
@@ -299,5 +300,36 @@ func TestStderrRedactedAndAudited(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "topsecretvalue") {
 		t.Errorf("stderr secret leaked in error: %q", err.Error())
+	}
+}
+
+func TestUserOverrideAllowlist(t *testing.T) {
+	r, mr := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		if strings.HasPrefix(cmd, "realpath") {
+			return sshclient.RunResult{Stdout: "/var/log/nginx/error.log\n"}, nil
+		}
+		return sshclient.RunResult{Stdout: "ok\n"}, nil
+	})
+	h := r.Cfg.Hosts["prod"]
+	h.AllowedUsers = []string{"appuser"}
+	r.Cfg.Hosts["prod"] = h
+
+	if _, err := r.Tail(context.Background(), TailRequest{
+		Host: "prod",
+		User: "appuser",
+		Path: "/var/log/nginx/error.log",
+	}); err != nil {
+		t.Fatalf("allowed user override failed: %v", err)
+	}
+	if mr.calls[1].user != "appuser" {
+		t.Errorf("got user %q, want appuser", mr.calls[1].user)
+	}
+
+	if _, err := r.Tail(context.Background(), TailRequest{
+		Host: "prod",
+		User: "root",
+		Path: "/var/log/nginx/error.log",
+	}); !policy.IsPolicyError(err) {
+		t.Fatalf("expected PolicyError for disallowed user root, got %v", err)
 	}
 }

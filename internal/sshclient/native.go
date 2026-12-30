@@ -15,16 +15,18 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"rlog/internal/config"
+	"rlog/internal/vault"
 )
 
 type NativeRunner struct {
 	ConnectTimeout time.Duration
+	Vault          vault.Store
 }
 
 func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd string, maxBytes int64) (RunResult, error) {
 	hostKeyCallback, err := knownhosts.New(host.KnownHosts)
 	if err != nil {
-		return RunResult{}, &ClientError{PublicMsg: "SSH host key verification file could not be loaded", Err: err}
+		return RunResult{}, &ClientError{PublicMsg: "SSH known_hosts could not be loaded (run \"rlog add\" to trust the host)", Err: err}
 	}
 
 	timeout := n.ConnectTimeout
@@ -32,7 +34,7 @@ func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		timeout = config.DefaultConnectTimeout
 	}
 
-	authMethods, closers, err := buildAuthMethods(host, timeout)
+	authMethods, closers, err := buildAuthMethods(host, timeout, n.Vault)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -42,7 +44,11 @@ func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		}
 	}()
 	if len(authMethods) == 0 {
-		return RunResult{}, &ClientError{PublicMsg: "no SSH key or agent authentication method available"}
+		msg := "no SSH key or agent authentication method available (run \"rlog add\", set key_path, or start ssh-agent)"
+		if host.UseAgent && host.KeyPath == "" && !host.UseKeyring {
+			msg = "ssh-agent is not running or unreachable (start ssh-agent / set SSH_AUTH_SOCK, or configure key_path)"
+		}
+		return RunResult{}, &ClientError{PublicMsg: msg}
 	}
 
 	clientCfg := &ssh.ClientConfig{
@@ -172,7 +178,7 @@ func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 	return res, nil
 }
 
-func buildAuthMethods(host config.HostConfig, timeout time.Duration) ([]ssh.AuthMethod, []net.Conn, error) {
+func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault.Store) ([]ssh.AuthMethod, []net.Conn, error) {
 	var methods []ssh.AuthMethod
 	var conns []net.Conn
 
@@ -186,19 +192,43 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration) ([]ssh.Auth
 	}
 
 	if host.KeyPath != "" {
+		// #nosec G304 -- key path is configured by the operator in config.yaml.
 		keyBytes, err := os.ReadFile(host.KeyPath)
 		if err != nil {
-			if len(methods) == 0 {
+			if len(methods) == 0 && !host.UseKeyring {
 				return nil, conns, &ClientError{PublicMsg: "SSH private key could not be read", Err: err}
 			}
 		} else {
 			signer, err := ssh.ParsePrivateKey(keyBytes)
 			if err != nil {
-				if len(methods) == 0 {
+				if len(methods) == 0 && !host.UseKeyring {
 					return nil, conns, &ClientError{PublicMsg: "SSH private key could not be parsed (use ssh-agent for passphrase-protected keys)", Err: err}
 				}
 			} else {
 				methods = append(methods, ssh.PublicKeys(signer))
+			}
+		}
+	}
+
+	if host.UseKeyring {
+		if store == nil {
+			if len(methods) == 0 {
+				return nil, conns, &ClientError{PublicMsg: "OS vault is not configured"}
+			}
+		} else {
+			secret, err := store.Get(host.Alias, host.User)
+			if err != nil {
+				if len(methods) == 0 {
+					return nil, conns, &ClientError{PublicMsg: "OS vault credential could not be loaded (run \"rlog add --auth vault\")", Err: err}
+				}
+			} else if secret != "" {
+				methods = append(methods, ssh.Password(secret))
+				methods = append(methods, ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+					if len(questions) == 1 {
+						return []string{secret}, nil
+					}
+					return nil, nil
+				}))
 			}
 		}
 	}

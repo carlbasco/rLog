@@ -38,10 +38,11 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		"-o", "PermitLocalCommand=no",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", connectSecs),
 		"-T",
-		"--",
-		host.SSHAlias,
-		cmd,
 	}
+	if host.User != "" {
+		args = append(args, "-l", host.User)
+	}
+	args = append(args, "--", host.SSHAlias, cmd)
 	// #nosec G204 -- invokes system ssh with fixed hardening flags, "--", validated alias, and quoted read-only command.
 	ec := exec.CommandContext(cmdCtx, "ssh", args...)
 

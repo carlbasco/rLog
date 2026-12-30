@@ -169,4 +169,14 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 	if strings.Contains(st.Text, "10.0.1.99") || strings.Contains(st.Text, "id_ed25519") {
 		t.Errorf("toolError leaked sensitive info: %q", st.Text)
 	}
+
+	// 5. Sanitized RemoteError (e.g. file not found) is surfaced for AI agents.
+	remRes := toolError(&reader.RemoteError{Msg: "tail failed (exit 1): No such file or directory"})
+	if !remRes.IsError {
+		t.Fatalf("expected isError=true for RemoteError")
+	}
+	rt, ok := remRes.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(rt.Text, "No such file or directory") {
+		t.Errorf("expected RemoteError message to surface, got %+v", remRes.Content)
+	}
 }
