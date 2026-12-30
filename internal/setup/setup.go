@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,110 +20,129 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"rlog/internal/policy"
+	"rlog/internal/sshclient"
 )
 
-// EnsureEd25519Key returns the single-line authorized_keys public key entry for keyPath,
-// creating a new ed25519 key pair (0700 dir, 0600 private key, 0600 .pub) if missing.
-func EnsureEd25519Key(keyPath string) (pubKeyLine string, created bool, err error) {
-	pubPath := keyPath + ".pub"
-	if _, statErr := os.Stat(keyPath); statErr == nil {
-		if pubBytes, readErr := os.ReadFile(pubPath); readErr == nil { // #nosec G304 -- operator key path.
-			line := strings.TrimSpace(string(pubBytes))
-			if line != "" {
-				return line, false, nil
-			}
-		}
-		privBytes, readErr := os.ReadFile(keyPath) // #nosec G304 -- operator key path.
-		if readErr != nil {
-			return "", false, fmt.Errorf("read existing SSH key: %w", readErr)
-		}
-		signer, parseErr := ssh.ParsePrivateKey(privBytes)
-		if parseErr != nil {
-			return "", false, fmt.Errorf("parse existing SSH key: %w", parseErr)
-		}
-		line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
-		return line, false, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", false, statErr
-	}
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", false, fmt.Errorf("generate ed25519 key: %w", err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		return "", false, fmt.Errorf("encode SSH public key: %w", err)
-	}
-	pemBlock, err := ssh.MarshalPrivateKey(priv, "rlog")
-	if err != nil {
-		return "", false, fmt.Errorf("encode SSH private key: %w", err)
-	}
-
-	hostLabel, _ := os.Hostname()
-	if hostLabel == "" {
-		hostLabel = "workstation"
-	}
-	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " rlog@" + hostLabel
-
-	if err = os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return "", false, fmt.Errorf("create .ssh directory: %w", err)
-	}
-	if err = os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
-		return "", false, fmt.Errorf("write private key: %w", err)
-	}
-	if err = os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o600); err != nil {
-		return "", false, fmt.Errorf("write public key: %w", err)
-	}
-	return pubLine, true, nil
-}
+const (
+	puttyKeyHeader       = "PuTTY-User-Key-File-"
+	restrictedKeyOptions = "no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding"
+)
 
 type ConfirmHostKeyFunc func(hostname string, fingerprint string) (bool, error)
 
-func InstallPublicKey(
+type PathCheckResult struct {
+	Original            string
+	Expanded            string
+	Resolved            string
+	HasPlaceholder      bool
+	PlaceholderMismatch bool
+}
+
+func sanitizeLabelPart(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "host"
+	}
+	return b.String()
+}
+
+func GenerateVaultEd25519Key(alias string) (privPEM []byte, restrictedPubLine, keyBlob, label string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("generate ed25519 key: %w", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("encode SSH public key: %w", err)
+	}
+	localHost, _ := os.Hostname()
+	if localHost == "" {
+		localHost = "workstation"
+	}
+	label = "rlog:" + sanitizeLabelPart(alias) + "@" + sanitizeLabelPart(localHost)
+	pemBlock, err := ssh.MarshalPrivateKey(priv, label)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("encode SSH private key: %w", err)
+	}
+	privPEM = pem.EncodeToMemory(pemBlock)
+	keyBlob = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	restrictedPubLine = restrictedKeyOptions + " " + keyBlob + " " + label
+	return privPEM, restrictedPubLine, keyBlob, label, nil
+}
+
+func PublicKeyBlobFromPEM(privPEM []byte) (ssh.Signer, string, error) {
+	signer, err := ssh.ParsePrivateKey(privPEM)
+	if err != nil {
+		return nil, "", err
+	}
+	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), nil
+}
+
+func InspectKeyFile(keyPath string) (needsPassphrase bool, keyBytes []byte, err error) {
+	// #nosec G304 -- operator-supplied key path.
+	keyBytes, err = os.ReadFile(keyPath)
+	if err != nil {
+		return false, nil, fmt.Errorf("read private key: %w", err)
+	}
+	if bytes.HasPrefix(bytes.TrimSpace(keyBytes), []byte(puttyKeyHeader)) {
+		return false, nil, errors.New("PuTTY/WinSCP .ppk keys are not supported; export the key in OpenSSH format with PuTTYgen")
+	}
+	_, parseErr := ssh.ParsePrivateKey(keyBytes)
+	if parseErr != nil {
+		var passErr *ssh.PassphraseMissingError
+		if errors.As(parseErr, &passErr) {
+			return true, keyBytes, nil
+		}
+		return false, nil, fmt.Errorf("parse private key: %w", parseErr)
+	}
+	return false, keyBytes, nil
+}
+
+func ParseKeyBytes(keyBytes []byte, passphrase string) (ssh.Signer, error) {
+	if passphrase == "" {
+		return ssh.ParsePrivateKey(keyBytes)
+	}
+	return ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(passphrase))
+}
+
+func DialPassword(
 	ctx context.Context,
 	hostname string,
 	port int,
 	user string,
 	password string,
-	keyPath string,
-	pubKeyLine string,
 	knownHostsPath string,
+	expectedFP string,
 	confirmFn ConfirmHostKeyFunc,
-) error {
-	// Parse the local private key before connecting so a passphrase-protected key
-	// fails immediately instead of modifying remote authorized_keys first.
-	privBytes, err := os.ReadFile(keyPath) // #nosec G304 -- operator key path.
-	if err != nil {
-		return fmt.Errorf("read private key: %w", err)
-	}
-	signer, err := ssh.ParsePrivateKey(privBytes)
-	if err != nil {
-		var passErr *ssh.PassphraseMissingError
-		if errors.As(err, &passErr) {
-			return fmt.Errorf("existing key %s is passphrase-protected; rlog add requires an unencrypted key (or load it in ssh-agent and add the host manually)", keyPath)
-		}
-		return fmt.Errorf("parse private key: %w", err)
-	}
+) (*ssh.Client, error) {
+	return dialSSH(ctx, hostname, port, user, sshclient.OneShotPasswordAuth(password), knownHostsPath, expectedFP, confirmFn, true)
+}
 
-	pwAuth := []ssh.AuthMethod{
-		ssh.Password(password),
-		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
-			if len(questions) == 1 && len(echos) == 1 && !echos[0] {
-				return []string{password}, nil
-			}
-			return nil, nil
-		}),
-	}
-	client, err := dialSSH(ctx, hostname, port, user, pwAuth, knownHostsPath, confirmFn, true)
-	if err != nil {
-		return fmt.Errorf("initial password login failed: %w", err)
-	}
-	defer func() { _ = client.Close() }()
+func DialKey(
+	ctx context.Context,
+	hostname string,
+	port int,
+	user string,
+	signer ssh.Signer,
+	knownHostsPath string,
+	expectedFP string,
+	confirmFn ConfirmHostKeyFunc,
+) (*ssh.Client, error) {
+	return dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, expectedFP, confirmFn, true)
+}
 
+func runRemoteCmd(ctx context.Context, client *ssh.Client, cmd string) (string, error) {
 	sess, err := client.NewSession()
 	if err != nil {
-		return fmt.Errorf("create SSH session: %w", err)
+		return "", err
 	}
 	defer func() { _ = sess.Close() }()
 
@@ -132,56 +153,145 @@ func InstallPublicKey(
 		select {
 		case <-cmdCtx.Done():
 			_ = sess.Close()
-			_ = client.Close()
 		case <-stopCancel:
 		}
 	}()
 
-	quotedKey := policy.ShellQuote(pubKeyLine)
-	installCmd := fmt.Sprintf(
-		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF -- %s ~/.ssh/authorized_keys || (([ -s ~/.ssh/authorized_keys ] && [ -n \"$(tail -c1 ~/.ssh/authorized_keys)\" ] && printf '\\n' >> ~/.ssh/authorized_keys || true) && printf '%%s\\n' %s >> ~/.ssh/authorized_keys))",
-		quotedKey, quotedKey,
-	)
-	out, runErr := sess.CombinedOutput(installCmd)
+	out, runErr := sess.CombinedOutput(cmd)
 	close(stopCancel)
 	if cmdCtx.Err() != nil {
-		return fmt.Errorf("install public key timed out: %w", cmdCtx.Err())
+		return "", cmdCtx.Err()
 	}
-	if runErr != nil {
-		return fmt.Errorf("install public key: %w (%s)", runErr, strings.TrimSpace(string(out)))
+	return string(out), runErr
+}
+
+func VerifyRemotePaths(ctx context.Context, client *ssh.Client, rawPaths []string, alias, user string) (string, []PathCheckResult, error) {
+	homeOut, err := runRemoteCmd(ctx, client, `printf '%s' "$HOME"`)
+	if err != nil {
+		return "", nil, fmt.Errorf("query remote home directory: %w", err)
+	}
+	remoteHome := strings.TrimSpace(homeOut)
+	if remoteHome != "" {
+		remoteHome = path.Clean(remoteHome)
 	}
 
-	verifyClient, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, nil, false)
+	results := make([]PathCheckResult, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		hasPlaceholder := strings.Contains(raw, "{host}") || strings.Contains(raw, "{user}")
+		expanded := strings.ReplaceAll(raw, "{host}", alias)
+		if strings.Contains(expanded, "{user}") {
+			if user == "" {
+				return "", nil, fmt.Errorf("allowed path %q uses {user} but username is empty", raw)
+			}
+			expanded = strings.ReplaceAll(expanded, "{user}", user)
+		}
+		quoted := policy.ShellQuote(expanded)
+		out, runErr := runRemoteCmd(ctx, client, "realpath -e -- "+quoted)
+		if runErr != nil {
+			msg := strings.TrimSpace(out)
+			if msg == "" {
+				msg = runErr.Error()
+			}
+			return "", nil, fmt.Errorf("path %q does not exist or cannot be accessed: %s", expanded, msg)
+		}
+		resolved := strings.TrimRight(out, "\r\n")
+		if resolved == "" || strings.ContainsAny(resolved, "\r\n") {
+			return "", nil, fmt.Errorf("path %q resolved to an unexpected value", expanded)
+		}
+		if _, err = runRemoteCmd(ctx, client, "test -r "+policy.ShellQuote(resolved)); err != nil {
+			return "", nil, fmt.Errorf("path %q is not readable by user %q", resolved, user)
+		}
+		mismatch := hasPlaceholder && path.Clean(expanded) != path.Clean(resolved)
+		results = append(results, PathCheckResult{
+			Original:            raw,
+			Expanded:            path.Clean(expanded),
+			Resolved:            path.Clean(resolved),
+			HasPlaceholder:      hasPlaceholder,
+			PlaceholderMismatch: mismatch,
+		})
+	}
+	return remoteHome, results, nil
+}
+
+func InstallVaultPublicKey(
+	ctx context.Context,
+	pwClient *ssh.Client,
+	hostname string,
+	port int,
+	user string,
+	signer ssh.Signer,
+	restrictedPubLine string,
+	keyBlob string,
+	knownHostsPath string,
+) error {
+	quotedLine := policy.ShellQuote(restrictedPubLine)
+	quotedBlob := policy.ShellQuote(keyBlob)
+	installCmd := fmt.Sprintf(
+		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qF -- %s ~/.ssh/authorized_keys || (([ -s ~/.ssh/authorized_keys ] && [ -n \"$(tail -c1 ~/.ssh/authorized_keys)\" ] && printf '\\n' >> ~/.ssh/authorized_keys || true) && printf '%%s\\n' %s >> ~/.ssh/authorized_keys))",
+		quotedBlob, quotedLine,
+	)
+	if out, runErr := runRemoteCmd(ctx, pwClient, installCmd); runErr != nil {
+		return fmt.Errorf("install public key: %w (%s)", runErr, strings.TrimSpace(out))
+	}
+
+	verifyClient, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
 	if err != nil {
-		return fmt.Errorf("key-only verification failed: %w", err)
+		// Roll back the authorized_keys line using an uncanceled context so a
+		// handshake timeout does not prevent cleanup.
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_, rbErr := runRemoteCmd(rbCtx, pwClient, removeAuthorizedKeyCmd(keyBlob))
+		rbCancel()
+		if rbErr != nil {
+			return fmt.Errorf("key-only verification failed (%w); rollback of authorized_keys ALSO FAILED (%w) — remove key manually: %s", err, rbErr, restrictedPubLine)
+		}
+		return fmt.Errorf("key-only verification failed (rolled back server key): %w", err)
 	}
 	_ = verifyClient.Close()
 	return nil
 }
 
-func VerifyVaultLogin(
+func removeAuthorizedKeyCmd(keyBlob string) string {
+	quotedBlob := policy.ShellQuote(keyBlob)
+	return fmt.Sprintf(
+		`if [ -f ~/.ssh/authorized_keys ]; then tmp=$(mktemp ~/.ssh/.rlog_ak.XXXXXX) && chmod 600 "$tmp" && awk -v k=%s '{ m=0; for (i=1; i<NF; i++) { if ($i " " $(i+1) == k) { m=1; break } } if (!m) print }' ~/.ssh/authorized_keys > "$tmp" && mv "$tmp" ~/.ssh/authorized_keys || { rm -f "$tmp"; exit 1; }; fi`,
+		quotedBlob,
+	)
+}
+
+func isAuthRejection(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unable to authenticate")
+}
+
+func RemovePublicKey(
 	ctx context.Context,
 	hostname string,
 	port int,
 	user string,
-	password string,
+	signer ssh.Signer,
+	keyBlob string,
 	knownHostsPath string,
-	confirmFn ConfirmHostKeyFunc,
 ) error {
-	pwAuth := []ssh.AuthMethod{
-		ssh.Password(password),
-		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
-			if len(questions) == 1 && len(echos) == 1 && !echos[0] {
-				return []string{password}, nil
-			}
-			return nil, nil
-		}),
-	}
-	client, err := dialSSH(ctx, hostname, port, user, pwAuth, knownHostsPath, confirmFn, true)
+	client, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
 	if err != nil {
-		return fmt.Errorf("login verification failed: %w", err)
+		if isAuthRejection(err) {
+			return nil
+		}
+		return fmt.Errorf("cannot reach server to remove SSH key: %w", err)
 	}
+	out, runErr := runRemoteCmd(ctx, client, removeAuthorizedKeyCmd(keyBlob))
 	_ = client.Close()
+	if runErr != nil {
+		return fmt.Errorf("failed to remove key from authorized_keys: %w (%s)", runErr, strings.TrimSpace(out))
+	}
+
+	verifyClient, verifyErr := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
+	if verifyErr == nil {
+		_ = verifyClient.Close()
+		return errors.New("server still accepts the removed SSH key")
+	}
+	if !isAuthRejection(verifyErr) {
+		return fmt.Errorf("could not verify key removal: %w", verifyErr)
+	}
 	return nil
 }
 
@@ -192,6 +302,7 @@ func dialSSH(
 	user string,
 	auth []ssh.AuthMethod,
 	knownHostsPath string,
+	expectedFP string,
 	confirmFn ConfirmHostKeyFunc,
 	tofu bool,
 ) (*ssh.Client, error) {
@@ -212,8 +323,6 @@ func dialSSH(
 
 	var hostKeyCB ssh.HostKeyCallback
 	if tofu {
-		// Pause the socket deadline while waiting on interactive host-key confirmation
-		// so reading the fingerprint never triggers a 10s i/o timeout.
 		wrappedConfirm := confirmFn
 		if confirmFn != nil {
 			wrappedConfirm = func(h, fp string) (bool, error) {
@@ -223,7 +332,7 @@ func dialSSH(
 				return ok, cErr
 			}
 		}
-		hostKeyCB, err = trustOnFirstUseCallback(knownHostsPath, wrappedConfirm)
+		hostKeyCB, err = trustOnFirstUseCallback(knownHostsPath, expectedFP, wrappedConfirm)
 	} else {
 		hostKeyCB, err = knownhosts.New(knownHostsPath)
 	}
@@ -247,38 +356,50 @@ func dialSSH(
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
-func trustOnFirstUseCallback(knownHostsPath string, confirmFn ConfirmHostKeyFunc) (ssh.HostKeyCallback, error) {
-	if err := os.MkdirAll(filepath.Dir(knownHostsPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create known_hosts directory: %w", err)
-	}
-	if _, err := os.Stat(knownHostsPath); errors.Is(err, os.ErrNotExist) {
-		if writeErr := os.WriteFile(knownHostsPath, nil, 0o600); writeErr != nil {
-			return nil, fmt.Errorf("create known_hosts file: %w", writeErr)
+func trustOnFirstUseCallback(knownHostsPath, expectedFP string, confirmFn ConfirmHostKeyFunc) (ssh.HostKeyCallback, error) {
+	var existingCB ssh.HostKeyCallback
+	if _, err := os.Stat(knownHostsPath); err == nil {
+		existingCB, err = knownhosts.New(knownHostsPath)
+		if err != nil {
+			return nil, fmt.Errorf("load known_hosts: %w", err)
 		}
-	}
-	existingCB, err := knownhosts.New(knownHostsPath)
-	if err != nil {
-		return nil, fmt.Errorf("load known_hosts: %w", err)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat known_hosts: %w", err)
 	}
 
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		cbErr := existingCB(hostname, remote, key)
-		if cbErr == nil {
-			return nil
+		actualFP := ssh.FingerprintSHA256(key)
+		if existingCB != nil {
+			cbErr := existingCB(hostname, remote, key)
+			if cbErr == nil {
+				if expectedFP != "" && actualFP != expectedFP {
+					return fmt.Errorf("host key fingerprint mismatch: got %s, expected %s", actualFP, expectedFP)
+				}
+				return nil
+			}
+			var keyErr *knownhosts.KeyError
+			if errors.As(cbErr, &keyErr) && len(keyErr.Want) > 0 {
+				return errors.New("remote host key CHANGED and does not match known_hosts; aborting")
+			}
 		}
-		var keyErr *knownhosts.KeyError
-		if errors.As(cbErr, &keyErr) && len(keyErr.Want) > 0 {
-			return errors.New("remote host key CHANGED and does not match known_hosts; aborting")
+		if expectedFP != "" {
+			if actualFP != expectedFP {
+				return fmt.Errorf("host key fingerprint mismatch: got %s, expected %s", actualFP, expectedFP)
+			}
+		} else {
+			if confirmFn == nil {
+				return errors.New("unknown host key and no interactive confirmation callback available")
+			}
+			ok, err := confirmFn(hostname, actualFP)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("host key not trusted by user")
+			}
 		}
-		if confirmFn == nil {
-			return errors.New("unknown host key and no interactive confirmation callback available")
-		}
-		ok, err := confirmFn(hostname, ssh.FingerprintSHA256(key))
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.New("host key not trusted by user")
+		if err := os.MkdirAll(filepath.Dir(knownHostsPath), 0o700); err != nil {
+			return fmt.Errorf("create known_hosts directory: %w", err)
 		}
 		line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
 		needsNewline := false

@@ -14,8 +14,9 @@ import (
 // ClientError wraps an SSH transport error with a sanitized PublicMsg safe to
 // return to MCP clients without leaking local key paths, known_hosts paths, or IPs.
 type ClientError struct {
-	PublicMsg string
-	Err       error
+	PublicMsg  string
+	AuthFailed bool
+	Err        error
 }
 
 func (e *ClientError) Error() string {
@@ -37,6 +38,11 @@ func PublicMessage(err error) (string, bool) {
 	return "", false
 }
 
+func IsAuthFailed(err error) bool {
+	var ce *ClientError
+	return errors.As(err, &ce) && ce.AuthFailed
+}
+
 type RunResult struct {
 	Stdout    string
 	Stderr    string
@@ -47,6 +53,15 @@ type RunResult struct {
 
 type Runner interface {
 	Run(ctx context.Context, host config.HostConfig, cmd string, maxBytes int64) (RunResult, error)
+}
+
+type Session interface {
+	Run(ctx context.Context, cmd string, maxBytes int64) (RunResult, error)
+	Close() error
+}
+
+type SessionOpener interface {
+	OpenSession(ctx context.Context, host config.HostConfig) (Session, error)
 }
 
 type Dispatcher struct {
@@ -66,6 +81,26 @@ func (d *Dispatcher) Run(ctx context.Context, host config.HostConfig, cmd string
 		return d.SysSSH.Run(ctx, host, cmd, maxBytes)
 	}
 	return d.Native.Run(ctx, host, cmd, maxBytes)
+}
+
+func (d *Dispatcher) OpenSession(ctx context.Context, host config.HostConfig) (Session, error) {
+	if host.UseSystemSSH {
+		return &singleCallSession{runner: d.SysSSH, host: host}, nil
+	}
+	return d.Native.OpenSession(ctx, host)
+}
+
+type singleCallSession struct {
+	runner Runner
+	host   config.HostConfig
+}
+
+func (s *singleCallSession) Run(ctx context.Context, cmd string, maxBytes int64) (RunResult, error) {
+	return s.runner.Run(ctx, s.host, cmd, maxBytes)
+}
+
+func (s *singleCallSession) Close() error {
+	return nil
 }
 
 // readLimited reads up to maxBytes+1 bytes from r to detect truncation without

@@ -10,7 +10,8 @@ import (
 )
 
 type PolicyError struct {
-	Msg string
+	Msg           string
+	SymlinkEscape bool
 }
 
 func (e *PolicyError) Error() string {
@@ -93,7 +94,7 @@ func ValidateResolvedPath(hostCfg config.HostConfig, resolved string) (string, e
 	}
 	cleaned, err := ValidatePath(hostCfg, trimmed)
 	if err != nil {
-		return "", &PolicyError{Msg: "resolved symlink target is outside allowed_paths"}
+		return "", &PolicyError{Msg: "resolved symlink target is outside allowed_paths", SymlinkEscape: true}
 	}
 	return cleaned, nil
 }

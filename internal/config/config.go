@@ -94,6 +94,7 @@ type ProfileConfig struct {
 	KeyPath      string   `yaml:"key_path,omitempty"`
 	UseAgent     *bool    `yaml:"use_agent,omitempty"`
 	UseKeyring   *bool    `yaml:"use_keyring,omitempty"`
+	UseVaultKey  *bool    `yaml:"use_vault_key,omitempty"`
 	KnownHosts   string   `yaml:"known_hosts,omitempty"`
 	AllowedPaths []string `yaml:"allowed_paths,omitempty"`
 	AllowedUnits []string `yaml:"allowed_units,omitempty"`
@@ -101,6 +102,7 @@ type ProfileConfig struct {
 
 type HostConfig struct {
 	Alias        string   `yaml:"-"`
+	DefaultUser  string   `yaml:"-"`
 	Profile      string   `yaml:"profile,omitempty"`
 	Hostname     string   `yaml:"hostname,omitempty"`
 	Port         int      `yaml:"port,omitempty"`
@@ -109,14 +111,16 @@ type HostConfig struct {
 	KeyPath      string   `yaml:"key_path,omitempty"`
 	UseAgent     bool     `yaml:"use_agent,omitempty"`
 	UseKeyring   bool     `yaml:"use_keyring,omitempty"`
+	UseVaultKey  bool     `yaml:"use_vault_key,omitempty"`
 	KnownHosts   string   `yaml:"known_hosts,omitempty"`
 	UseSystemSSH bool     `yaml:"use_system_ssh,omitempty"`
 	SSHAlias     string   `yaml:"ssh_alias,omitempty"`
 	AllowedPaths []string `yaml:"allowed_paths,omitempty"`
 	AllowedUnits []string `yaml:"allowed_units,omitempty"`
 
-	useAgentSet   bool
-	useKeyringSet bool
+	useAgentSet    bool
+	useKeyringSet  bool
+	useVaultKeySet bool
 }
 
 // ResolvePath lookup order:
@@ -189,6 +193,9 @@ func Parse(data []byte) (*Config, error) {
 		if nodeHasKey(&node, "use_keyring") {
 			h.useKeyringSet = true
 		}
+		if nodeHasKey(&node, "use_vault_key") {
+			h.useVaultKeySet = true
+		}
 		cfg.Hosts[name] = h
 	}
 
@@ -248,6 +255,9 @@ func (c *Config) applyProfiles() error {
 		}
 		if !h.useKeyringSet && prof.UseKeyring != nil {
 			h.UseKeyring = *prof.UseKeyring
+		}
+		if !h.useVaultKeySet && prof.UseVaultKey != nil {
+			h.UseVaultKey = *prof.UseVaultKey
 		}
 		if h.KnownHosts == "" && prof.KnownHosts != "" {
 			h.KnownHosts = prof.KnownHosts
@@ -324,11 +334,10 @@ func (c *Config) applyDefaults() error {
 		if len(h.AllowedPaths) > 0 {
 			expanded := make([]string, len(h.AllowedPaths))
 			for i, p := range h.AllowedPaths {
-				if strings.Contains(p, "{user}") && h.User == "" {
+				if strings.Contains(p, "{user}") && h.User == "" && len(h.AllowedUsers) == 0 {
 					return &ConfigError{Msg: fmt.Sprintf("host %q uses {user} in allowed_paths entry %q but has empty user", name, p)}
 				}
 				p = strings.ReplaceAll(p, "{host}", name)
-				p = strings.ReplaceAll(p, "{user}", h.User)
 				expanded[i] = p
 			}
 			h.AllowedPaths = expanded
@@ -399,6 +408,9 @@ func ValidateHostEntry(name string, h HostConfig) error {
 		if h.UseKeyring {
 			return &ConfigError{Msg: fmt.Sprintf("host %q cannot set both use_system_ssh and use_keyring", name)}
 		}
+		if h.UseVaultKey {
+			return &ConfigError{Msg: fmt.Sprintf("host %q cannot set both use_system_ssh and use_vault_key", name)}
+		}
 		if h.User != "" {
 			if err := validateUsername(h.User); err != nil {
 				return &ConfigError{Msg: fmt.Sprintf("host %q has invalid user %q: %v", name, h.User, err)}
@@ -438,6 +450,71 @@ func ValidateHostEntry(name string, h HostConfig) error {
 		}
 	}
 	return nil
+}
+
+func (h HostConfig) ExpandAllowedPaths(effectiveUser string) ([]string, error) {
+	if len(h.AllowedPaths) == 0 {
+		return nil, &ConfigError{Msg: fmt.Sprintf("host %q must specify at least one allowed_paths entry", h.Alias)}
+	}
+	out := make([]string, len(h.AllowedPaths))
+	for i, p := range h.AllowedPaths {
+		if strings.Contains(p, "{user}") {
+			if effectiveUser == "" {
+				return nil, &ConfigError{Msg: fmt.Sprintf("host %q uses {user} in allowed_paths entry %q but has empty user", h.Alias, p)}
+			}
+			p = strings.ReplaceAll(p, "{user}", effectiveUser)
+		}
+		if err := validateAllowedPath(h.Alias, p); err != nil {
+			return nil, err
+		}
+		out[i] = p
+	}
+	return out, nil
+}
+
+func validateAllowedPath(name, p string) error {
+	if err := checkControlChars(p); err != nil {
+		return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry with control character", name)}
+	}
+	if !strings.HasPrefix(p, "/") {
+		return &ConfigError{Msg: fmt.Sprintf("host %q has non-absolute allowed_paths entry %q", name, p)}
+	}
+	if strings.Contains(p, "*") {
+		return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry %q containing '*' (use directory prefixes like /var/log instead)", name, p)}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry %q containing '..'", name, p)}
+		}
+	}
+	if path.Clean(p) == "/" {
+		return &ConfigError{Msg: fmt.Sprintf("host %q cannot set allowed_paths to root \"/\"", name)}
+	}
+	return nil
+}
+
+func LoadRawHost(cfgPath, alias string) (HostConfig, bool, error) {
+	doc, err := loadYAMLDoc(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return HostConfig{}, false, nil
+		}
+		return HostConfig{}, false, err
+	}
+	hostsNode := findMapValue(doc.Content[0], "hosts")
+	if hostsNode == nil || hostsNode.Kind != yaml.MappingNode {
+		return HostConfig{}, false, nil
+	}
+	node := findMapValue(hostsNode, alias)
+	if node == nil {
+		return HostConfig{}, false, nil
+	}
+	var h HostConfig
+	if err = node.Decode(&h); err != nil {
+		return HostConfig{}, false, &ConfigError{Msg: fmt.Sprintf("invalid host %q", alias), Err: err}
+	}
+	h.Alias = alias
+	return h, true, nil
 }
 
 func HostExists(cfgPath, alias string) bool {

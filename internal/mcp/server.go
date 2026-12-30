@@ -99,7 +99,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "grep_log",
-		Description: "Search an allowlisted remote log file (.gz uses zgrep automatically).",
+		Description: "Search an allowlisted remote log file or directory (.gz uses zgrep automatically). Supports glob, latest, and max_files (newest first, default 10).",
 		Annotations: readOnlyAnnotations("Grep Log"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.GrepRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Grep(ctx, in)

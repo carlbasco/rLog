@@ -9,7 +9,7 @@
 #   3. OS user config directory
 #
 # Do NOT store passwords, private keys, or passphrases in this file.
-# Use "rlog add" to onboard servers automatically (SSH keys by default, or --auth vault for OS keyring).
+# Use "rlog add" to onboard servers (OS vault password by default, --auth ssh for vault-stored key, or --key <file>).
 
 defaults:
   connect_timeout: 5s
@@ -21,6 +21,7 @@ defaults:
   # allowed_paths: # optional global fallback (fail closed if unset everywhere)
   #   - /var/{host}/logs
 
+# Custom redact_patterns replaces DefaultRedactPatterns entirely — keep the defaults below if you add your own.
 # Patterns may optionally use a named group (?P<prefix>...) to keep the key/prefix
 # visible and redact only the value. Plain (...) groups redact the entire match.
 redact_patterns:
@@ -52,15 +53,25 @@ hosts:
     profile: shared-box
     user: billing # -> /var/billing/logs
 
-  # Optional OS credential vault fallback (Windows Credential Manager / macOS Keychain / Linux Secret Service)
-  # Add credentials via: rlog add --auth vault
+  # Default OS credential vault password (Windows Credential Manager / macOS Keychain / Linux Secret Service)
+  # Add credentials via: rlog add
   legacy-box:
     hostname: 10.0.2.15
     port: 22
     user: logreader
     use_keyring: true
     allowed_paths:
-      - /var/log
+      - /var/log/myapp
+
+  # Restricted per-host Ed25519 key stored in the OS vault (no private key file on disk)
+  # Add via: rlog add --auth ssh
+  vault-key-box:
+    hostname: 10.0.2.16
+    port: 22
+    user: logreader
+    use_vault_key: true
+    allowed_paths:
+      - /var/log/nginx
 
   # Or delegate to local `ssh` binary (~/.ssh/config, ProxyJump)
   staging:

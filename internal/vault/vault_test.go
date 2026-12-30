@@ -8,6 +8,15 @@ import (
 func TestMemoryStoreCRUD(t *testing.T) {
 	s := NewMemoryStore()
 
+	if err := s.Available(); err != nil {
+		t.Fatalf("expected Available() == nil, got %v", err)
+	}
+	s.AvailableErr = errors.New("no dbus")
+	if err := s.Available(); err == nil {
+		t.Fatal("expected Available() error")
+	}
+	s.AvailableErr = nil
+
 	if _, err := s.Get("prod", "logreader"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
@@ -26,6 +35,39 @@ func TestMemoryStoreCRUD(t *testing.T) {
 	}
 	if _, err := s.Get("prod", "logreader"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestSecretKindsIsolated(t *testing.T) {
+	s := NewMemoryStore()
+	if err := s.SetKind("prod", "logreader", KindPassword, "pw"); err != nil {
+		t.Fatalf("SetKind password: %v", err)
+	}
+	if err := s.SetKind("prod", "logreader", KindSSHKey, "pem-data"); err != nil {
+		t.Fatalf("SetKind sshkey: %v", err)
+	}
+	if err := s.SetKind("prod", "logreader", KindPassphrase, "phrase"); err != nil {
+		t.Fatalf("SetKind passphrase: %v", err)
+	}
+
+	if got, err := s.Get("prod", "logreader"); err != nil || got != "pw" {
+		t.Errorf("Get password = (%q, %v), want (pw, nil)", got, err)
+	}
+	if got, err := s.GetKind("prod", "logreader", KindSSHKey); err != nil || got != "pem-data" {
+		t.Errorf("GetKind sshkey = (%q, %v), want (pem-data, nil)", got, err)
+	}
+	if got, err := s.GetKind("prod", "logreader", KindPassphrase); err != nil || got != "phrase" {
+		t.Errorf("GetKind passphrase = (%q, %v), want (phrase, nil)", got, err)
+	}
+
+	if err := s.DeleteKind("prod", "logreader", KindSSHKey); err != nil {
+		t.Fatalf("DeleteKind sshkey: %v", err)
+	}
+	if _, err := s.GetKind("prod", "logreader", KindSSHKey); !errors.Is(err, ErrNotFound) {
+		t.Errorf("expected ErrNotFound after deleting sshkey, got %v", err)
+	}
+	if got, err := s.Get("prod", "logreader"); err != nil || got != "pw" {
+		t.Errorf("password should remain after deleting sshkey, got (%q, %v)", got, err)
 	}
 }
 

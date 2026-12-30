@@ -110,6 +110,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{"negative connect_timeout", "defaults:\n  connect_timeout: -1s\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
 		{"unknown profile", "hosts:\n  h1:\n    profile: missing\n    hostname: 1.2.3.4\n"},
 		{"use_keyring with use_system_ssh", "hosts:\n  h1:\n    use_system_ssh: true\n    use_keyring: true\n    ssh_alias: box\n    allowed_paths: [/var/log]\n"},
+		{"use_vault_key with use_system_ssh", "hosts:\n  h1:\n    use_system_ssh: true\n    use_vault_key: true\n    ssh_alias: box\n    allowed_paths: [/var/log]\n"},
 		{"invalid allowed_users leading dash", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: logreader\n    allowed_users: [-root]\n    allowed_paths: [/var/log]\n"},
 		{"invalid allowed_users whitespace", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: logreader\n    allowed_users: [bad user]\n    allowed_paths: [/var/log]\n"},
 	}
@@ -331,8 +332,17 @@ hosts:
 		t.Errorf("alpha allowed_paths = %v, want [/var/alpha/logs]", got)
 	}
 	web := cfg.Hosts["box-web"]
-	if web.Hostname != "10.0.1.20" || len(web.AllowedPaths) != 1 || web.AllowedPaths[0] != "/var/web/logs" {
-		t.Errorf("unexpected box-web: %+v", web)
+	if web.Hostname != "10.0.1.20" || len(web.AllowedPaths) != 1 || web.AllowedPaths[0] != "/var/{user}/logs" {
+		t.Errorf("expected {user} preserved before ExpandAllowedPaths, got %+v", web)
+	}
+	if expanded, err := web.ExpandAllowedPaths("web"); err != nil || len(expanded) != 1 || expanded[0] != "/var/web/logs" {
+		t.Errorf("ExpandAllowedPaths(web) = (%v, %v), want [/var/web/logs]", expanded, err)
+	}
+	if expanded, err := web.ExpandAllowedPaths("billing"); err != nil || len(expanded) != 1 || expanded[0] != "/var/billing/logs" {
+		t.Errorf("ExpandAllowedPaths(billing) = (%v, %v), want [/var/billing/logs]", expanded, err)
+	}
+	if _, err := web.ExpandAllowedPaths(".."); !IsConfigError(err) {
+		t.Errorf("expected ConfigError for traversal via ExpandAllowedPaths, got %v", err)
 	}
 	if got := cfg.Hosts["box-api"].AllowedPaths; len(got) != 1 || got[0] != "/srv/api/logs" {
 		t.Errorf("box-api allowed_paths = %v, want [/srv/api/logs]", got)
@@ -376,5 +386,41 @@ hosts:
 `)
 	if _, err := Parse(badSysUser); !IsConfigError(err) {
 		t.Errorf("expected ConfigError for invalid user on use_system_ssh host, got %v", err)
+	}
+}
+
+func TestUseVaultKeyAndLoadRawHost(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	raw := `profiles:
+  vaulted:
+    use_vault_key: true
+    allowed_paths:
+      - /var/log/app
+hosts:
+  srv1:
+    profile: vaulted
+    hostname: 10.0.1.5
+    user: reader
+`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Hosts["srv1"].UseVaultKey {
+		t.Errorf("expected srv1 to inherit use_vault_key=true")
+	}
+
+	rawHost, ok, err := LoadRawHost(p, "srv1")
+	if err != nil || !ok {
+		t.Fatalf("LoadRawHost = (%+v, %v, %v)", rawHost, ok, err)
+	}
+	if rawHost.Profile != "vaulted" || rawHost.Hostname != "10.0.1.5" {
+		t.Errorf("unexpected rawHost: %+v", rawHost)
+	}
+	if _, ok, err = LoadRawHost(p, "missing"); err != nil || ok {
+		t.Errorf("expected missing host to return ok=false, err=nil; got ok=%v, err=%v", ok, err)
 	}
 }

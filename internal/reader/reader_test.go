@@ -127,6 +127,9 @@ func TestGrepUsesZgrepAndHandlesExitOne(t *testing.T) {
 		if strings.HasPrefix(cmd, "realpath") {
 			return sshclient.RunResult{Stdout: "/var/log/nginx/access.log.gz\n"}, nil
 		}
+		if strings.HasPrefix(cmd, "test -d") {
+			return sshclient.RunResult{ExitCode: 1}, nil
+		}
 		return sshclient.RunResult{ExitCode: 1}, nil
 	})
 
@@ -146,8 +149,8 @@ func TestGrepUsesZgrepAndHandlesExitOne(t *testing.T) {
 		t.Errorf("expected empty content, got %q", res.Content)
 	}
 	wantCmd := `zgrep -n -m 500 -i -F -C 5 -- '502'\''bad' '/var/log/nginx/access.log.gz'`
-	if mr.calls[1].cmd != wantCmd {
-		t.Errorf("got cmd %q, want %q", mr.calls[1].cmd, wantCmd)
+	if mr.calls[2].cmd != wantCmd {
+		t.Errorf("got cmd %q, want %q", mr.calls[2].cmd, wantCmd)
 	}
 }
 
@@ -341,5 +344,184 @@ func TestTruncateUTF8(t *testing.T) {
 	}
 	if got := truncateUTF8(s, 6); got != "abc€" {
 		t.Errorf("truncateUTF8(%q, 6) = %q, want abc€", s, got)
+	}
+}
+
+func TestUserOverrideExpandsPlaceholderAllowedPath(t *testing.T) {
+	r, mr := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		if strings.HasPrefix(cmd, "realpath") {
+			return sshclient.RunResult{Stdout: "/var/billing/logs/app.log\n"}, nil
+		}
+		return sshclient.RunResult{Stdout: "ok\n"}, nil
+	})
+	h := r.Cfg.Hosts["prod"]
+	h.AllowedUsers = []string{"billing"}
+	h.AllowedPaths = []string{"/var/{user}/logs"}
+	r.Cfg.Hosts["prod"] = h
+
+	if _, err := r.Tail(context.Background(), TailRequest{
+		Host: "prod",
+		User: "billing",
+		Path: "/var/billing/logs/app.log",
+	}); err != nil {
+		t.Fatalf("expected -u billing to expand {user}, got %v", err)
+	}
+	if mr.calls[1].user != "billing" {
+		t.Errorf("got user %q, want billing", mr.calls[1].user)
+	}
+}
+
+func TestSymlinkErrorHintCLIVsMCP(t *testing.T) {
+	r, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		return sshclient.RunResult{Stdout: "/etc/shadow\n"}, nil
+	})
+	r.Mode = "cli"
+	_, err := r.Tail(context.Background(), TailRequest{Host: "prod", Path: "/var/log/nginx/evil.log"})
+	if err == nil || !strings.Contains(err.Error(), "realpath") {
+		t.Errorf("expected CLI hint mentioning realpath, got %v", err)
+	}
+
+	r.Mode = "mcp"
+	_, err = r.Tail(context.Background(), TailRequest{Host: "prod", Path: "/var/log/nginx/evil.log"})
+	if err == nil || strings.Contains(err.Error(), "realpath") || strings.Contains(err.Error(), "/etc/shadow") {
+		t.Errorf("expected sanitized MCP error without realpath hint or target, got %v", err)
+	}
+}
+
+func TestGrepDirectoryMultiFileNewestFirstAndLatest(t *testing.T) {
+	r, mr := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		switch {
+		case cmd == "realpath -e -- '/var/log/nginx'":
+			return sshclient.RunResult{Stdout: "/var/log/nginx\n"}, nil
+		case strings.HasPrefix(cmd, "test -d '/var/log/nginx'"):
+			return sshclient.RunResult{ExitCode: 0}, nil
+		case strings.HasPrefix(cmd, "ls -1t -p -- '/var/log/nginx'"):
+			return sshclient.RunResult{Stdout: "subdir/\napp_3.log\nother.txt\napp_2.log.gz\napp_1.log\n"}, nil
+		case strings.HasPrefix(cmd, "realpath -e -- '/var/log/nginx/app_3.log'"):
+			return sshclient.RunResult{Stdout: "/var/log/nginx/app_3.log\n"}, nil
+		case strings.HasPrefix(cmd, "realpath -e -- '/var/log/nginx/app_2.log.gz'"):
+			return sshclient.RunResult{Stdout: "/var/log/nginx/app_2.log.gz\n"}, nil
+		case strings.HasPrefix(cmd, "test -f "):
+			return sshclient.RunResult{ExitCode: 0}, nil
+		case strings.Contains(cmd, "app_3.log"):
+			return sshclient.RunResult{Stdout: "10:ERROR password=topsecret\n"}, nil
+		case strings.Contains(cmd, "app_2.log.gz"):
+			return sshclient.RunResult{Stdout: "2:ERROR second\n"}, nil
+		default:
+			return sshclient.RunResult{ExitCode: 1}, nil
+		}
+	})
+
+	res, err := r.Grep(context.Background(), GrepRequest{
+		Host:       "prod",
+		Path:       "/var/log/nginx",
+		Pattern:    "ERROR",
+		Glob:       "app_*",
+		Latest:     true,
+		MaxFiles:   2,
+		MaxMatches: 5,
+	})
+	if err != nil {
+		t.Fatalf("Grep dir failed: %v", err)
+	}
+	if !strings.Contains(res.Content, "[rlog: searched newest 2 of 3 matching files]") {
+		t.Errorf("expected max-files notice, got %q", res.Content)
+	}
+	if !strings.Contains(res.Content, "app_3.log:10:ERROR password=[REDACTED]") {
+		t.Errorf("expected prefixed and redacted match from app_3.log, got %q", res.Content)
+	}
+	if !strings.Contains(res.Content, "app_2.log.gz:2:ERROR second") {
+		t.Errorf("expected prefixed match from app_2.log.gz, got %q", res.Content)
+	}
+	if !res.Redacted || strings.Contains(res.Content, "topsecret") {
+		t.Errorf("expected secret redacted, got %+v", res)
+	}
+	sawLatestPipe := false
+	for _, c := range mr.calls {
+		if strings.Contains(c.cmd, "app_3.log") && strings.Contains(c.cmd, "| tail -n 5") {
+			sawLatestPipe = true
+		}
+	}
+	if !sawLatestPipe {
+		t.Errorf("expected --latest to pipe grep to tail -n 5, calls=%+v", mr.calls)
+	}
+}
+
+func TestGrepDirContextAndTruncatedListing(t *testing.T) {
+	r, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		switch {
+		case cmd == "realpath -e -- '/var/log/nginx'":
+			return sshclient.RunResult{Stdout: "/var/log/nginx\n"}, nil
+		case cmd == "test -d '/var/log/nginx'":
+			return sshclient.RunResult{ExitCode: 0}, nil
+		case cmd == "ls -1t -p -- '/var/log/nginx'":
+			return sshclient.RunResult{Stdout: "a.log\nb.log\n"}, nil
+		case cmd == "realpath -e -- '/var/log/nginx/a.log'":
+			return sshclient.RunResult{Stdout: "/var/log/nginx/a.log\n"}, nil
+		case cmd == "realpath -e -- '/var/log/nginx/b.log'":
+			return sshclient.RunResult{Stdout: "/var/log/nginx/b.log\n"}, nil
+		case strings.HasPrefix(cmd, "test -f "):
+			return sshclient.RunResult{ExitCode: 0}, nil
+		case strings.Contains(cmd, "a.log"):
+			return sshclient.RunResult{Stdout: "9-ctx before\n10:ERROR one\n11-ctx after\n--\n20:ERROR two\n"}, nil
+		case strings.Contains(cmd, "b.log"):
+			return sshclient.RunResult{Stdout: "1:ERROR three\n"}, nil
+		default:
+			return sshclient.RunResult{ExitCode: 1}, nil
+		}
+	})
+
+	res, err := r.Grep(context.Background(), GrepRequest{
+		Host:       "prod",
+		Path:       "/var/log/nginx",
+		Pattern:    "ERROR",
+		Context:    1,
+		MaxMatches: 2,
+	})
+	if err != nil {
+		t.Fatalf("Grep dir with context failed: %v", err)
+	}
+	if !strings.Contains(res.Content, "a.log:10:ERROR one") || !strings.Contains(res.Content, "a.log:20:ERROR two") {
+		t.Errorf("expected both match lines despite context lines, got %q", res.Content)
+	}
+	if strings.Contains(res.Content, "b.log:1:ERROR three") {
+		t.Errorf("expected match budget to stop after 2 matches, got %q", res.Content)
+	}
+
+	rTrunc, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		switch cmd {
+		case "realpath -e -- '/var/log/nginx'":
+			return sshclient.RunResult{Stdout: "/var/log/nginx\n"}, nil
+		case "test -d '/var/log/nginx'":
+			return sshclient.RunResult{ExitCode: 0}, nil
+		case "ls -1t -p -- '/var/log/nginx'":
+			return sshclient.RunResult{Stdout: "a.log\n", Truncated: true}, nil
+		default:
+			return sshclient.RunResult{ExitCode: 1}, nil
+		}
+	})
+	if _, err = rTrunc.Grep(context.Background(), GrepRequest{
+		Host:    "prod",
+		Path:    "/var/log/nginx",
+		Pattern: "ERROR",
+	}); err == nil || !strings.Contains(err.Error(), "max_bytes") {
+		t.Errorf("expected max_bytes error on truncated dir listing, got %v", err)
+	}
+}
+
+func TestStatusTruncatesUTF8Safely(t *testing.T) {
+	r, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+		return sshclient.RunResult{Stdout: "ééééé"}, nil
+	})
+	r.Cfg.Defaults.MaxBytes = 16
+	res, err := r.Status(context.Background(), StatusRequest{Host: "prod"})
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if !res.Truncated {
+		t.Errorf("expected truncated=true")
+	}
+	if strings.ContainsRune(res.Content, '\uFFFD') {
+		t.Errorf("Status produced invalid UTF-8 rune: %q", res.Content)
 	}
 }

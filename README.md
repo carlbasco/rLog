@@ -61,23 +61,39 @@ rlog --version
 
 ## Quick start
 
-1. Add a server interactively. `rlog add` runs only in the CLI and is never exposed to MCP.
+1. Add a server. `rlog add` runs only in the CLI and is never exposed to MCP.
 
-   For SSH key authentication (the default), run:
+   **Default — password in the OS credential vault** (changes nothing on the server):
 
    ```bash
    rlog add
    ```
 
-   `rlog add` generates `~/.ssh/rlog_ed25519` if it does not exist. It asks you to trust the host key fingerprint, installs the public key using your password once, verifies key-only login, and writes the host to `config.yaml`. The password is not saved.
+   `rlog add` verifies your login, checks each allowed log path with `realpath -e`, saves the password in Windows Credential Manager, macOS Keychain, or Linux Secret Service, and writes `use_keyring: true` to `config.yaml`.
 
-   If a server blocks SSH keys, use the OS credential vault instead. On headless Linux or WSL without a D-Bus keyring daemon, use SSH keys because the vault backend requires D-Bus.
+   **Optional — restricted per-host SSH key stored in the OS vault** (survives password rotation):
 
    ```bash
-   rlog add --auth vault
+   rlog add --auth ssh
    ```
 
-   `rlog add --auth vault` saves the password in Windows Credential Manager, macOS Keychain, or Linux Secret Service. It writes `use_keyring: true` to `config.yaml`.
+   `rlog add --auth ssh` generates a separate Ed25519 key for that host, stores the private key in the OS vault (no key file on disk), asks before adding a restricted public key (`no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding`) to `~/.ssh/authorized_keys`, verifies key-only login, and writes `use_vault_key: true`.
+
+   **Optional — existing OpenSSH key file** (also works on headless Linux/WSL without an OS vault):
+
+   ```bash
+   rlog add --key ~/.ssh/id_ed25519
+   ```
+
+   `rlog add --key` saves only the key file path in `config.yaml`. If the key has a passphrase, it asks once and stores the passphrase in the OS vault (or you can load the key in `ssh-agent`). PuTTY/WinSCP `.ppk` keys must be exported in OpenSSH format with PuTTYgen first.
+
+   You can pass answers as flags (passwords and passphrases are always prompted interactively, never accepted as flags or environment variables):
+
+   ```bash
+   rlog add --name my-server --host server.example.com --user logreader --path /var/log/web --path /srv/apps/orders/logs
+   ```
+
+   If the OS vault is unavailable, `rlog add` stops up front and points you to `--key <file>`.
 
 2. Run a read-only command against the new host:
 
@@ -118,9 +134,10 @@ Follow these rules when you edit `config.yaml` (see [config.example.yaml](config
 
 - **Do not store secrets in `config.yaml`.** Keep passwords, private keys, and passphrases out of the file.
 - **Pass directory prefixes, not wildcards.** An entry such as `/var/log` allows every file and subdirectory under `/var/log`. `rlog` rejects entries that contain `*`.
-- **Use profiles to avoid repetition.** Define shared fields (`hostname`, `port`, `user`, `key_path`, `use_agent`, `allowed_paths`, and `allowed_units`) once under `profiles`.
-- **Expand `{host}` and `{user}` placeholders.** Both expand inside `allowed_paths`. `allowed_paths` falls back from the host, to the profile, to `defaults.allowed_paths`, and fails closed when unset everywhere.
-- **Allow multiple users per host when they share paths.** Set `allowed_users` and pass `-u <user>` on the CLI or `user` in MCP. Use separate host entries when each user needs different `allowed_paths`.
+- **Use profiles to avoid repetition.** Define shared fields (`hostname`, `port`, `user`, `key_path`, `use_vault_key`, `use_agent`, `allowed_paths`, and `allowed_units`) once under `profiles`.
+- **Expand `{host}` and `{user}` placeholders.** Both expand inside `allowed_paths`. `{user}` expands after `-u` is applied. `allowed_paths` falls back from the host, to the profile, to `defaults.allowed_paths`, and fails closed when unset everywhere.
+- **Custom `redact_patterns` replaces the built-in list.** If you define `redact_patterns` in `config.yaml`, copy the default patterns from `config.example.yaml` into your list to keep them active.
+- **Allow multiple users per host when they share paths.** Set `allowed_users` and pass `-u <user>` on the CLI or `user` in MCP. Use separate host entries when each user needs different `allowed_paths` or saved vault credentials.
 
 This example maps two users on one server to separate log directories:
 
@@ -158,15 +175,15 @@ CLI exit codes follow these values:
 
 | CLI command | MCP tool | Purpose |
 | --- | --- | --- |
-| `rlog add [--auth ssh\|vault]` | — | Onboard a server and create or update `config.yaml` (CLI only) |
-| `rlog remove <host>` | — | Remove a host and delete its OS vault entry if present (CLI only) |
+| `rlog add [--auth vault\|ssh \| --key <file>]` | — | Add or update a server (supports `--name`, `--host`, `--port`, `-u`, `--path`, `--unit`, `--fingerprint`; CLI only) |
+| `rlog remove <host> [--force]` | — | Remove rLog-managed server key, OS vault entry, and config entry in order (CLI only) |
 | `rlog config` | — | Print the resolved `config.yaml` path (CLI only) |
 | `rlog hosts` | `list_hosts` | List configured host aliases, users, allowed paths, and units |
 | `rlog ls <host> [dir]` | `list_logs` | List files in an allowlisted remote log directory |
 | `rlog tail <host> <path>` | `tail_log` | Read the last N lines of a log file |
 | `rlog head <host> <path>` | `head_log` | Read the first N lines of a log file |
 | `rlog read <host> <path> [--start N] [--end M]` | `read_log` | Read a bounded 1-indexed line range (`sed -n 's,ep;eq'`) |
-| `rlog grep <host> <path> <pattern>` | `grep_log` | Search a log file (uses `zgrep` for `.gz` files) |
+| `rlog grep <host> <path> <pattern> [--glob G] [--latest]` | `grep_log` | Search a log file or directory newest-first (uses `zgrep` for `.gz` files) |
 | `rlog journal <host> <unit>` | `read_journal` | Read `journalctl` output for an allowlisted systemd unit |
 | `rlog status <host>` | `server_status` | Read `uptime`, `df -h -l`, and `free -h` |
 | `rlog service <host> <unit>` | `service_status` | Read `systemctl status --no-pager --lines=0` for an allowlisted unit |
@@ -181,7 +198,9 @@ CLI exit codes follow these values:
 - **Symlink escape protection.** `rlog` resolves remote paths with `realpath -e --` before reading, listing, or searching. MCP errors do not expose resolved target paths.
 - **Hard resource limits.** Configurable caps bound `max_bytes`, `max_lines`, matches, context, and connect, handshake, and command timeouts. Output truncation aborts the remote call immediately.
 - **Value-only secret redaction.** Patterns that define `(?P<prefix>...)` keep the key visible and mask only the value. Patterns without that group redact the whole match. URL paths and `#fragments` stay intact.
-- **Key-based authentication and strict host verification.** `rlog` verifies host keys against `known_hosts`. It uses SSH keys and `ssh-agent` by default, or the OS vault when you opt in with `use_keyring: true`.
+- **One-shot password auth and MCP lockout protection.** Saved passwords are sent at most once per connection. In MCP mode, a rejected password is not retried until you update it with `rlog add` and restart your AI app.
+- **OS vault and strict host verification.** `rlog` verifies host keys against `known_hosts`. It stores passwords (default) or per-host restricted Ed25519 keys (`--auth ssh`) in the OS credential vault, or uses an existing local key file (`--key`).
+- **AI apps with shell access.** An AI app that can run arbitrary shell commands can bypass rLog's limits by using the saved login or editing `config.yaml`. Use a read-only server account and block `ssh` and rLog's config file in the AI app.
 - **Sanitized MCP errors.** MCP tool errors omit local key paths, `known_hosts` paths, and internal IP addresses.
 - **Opt-in audit logging.** Set `defaults.audit_log` in `config.yaml` to append one JSON line per call to a local file.
 
