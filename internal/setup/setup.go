@@ -20,42 +20,6 @@ import (
 	"rlog/internal/policy"
 )
 
-const StarterConfigYAML = `# rLog configuration (no passwords or private keys stored here).
-# Use "rlog add" to onboard servers automatically.
-
-defaults:
-  connect_timeout: 5s
-  cmd_timeout: 15s
-  max_lines: 200
-  max_bytes: 65536
-  redact_secrets: true
-  # audit_log: ~/.config/rlog/audit.log
-
-# profiles:
-#   web:
-#     user: logreader
-#     key_path: ~/.ssh/rlog_ed25519
-#     use_agent: true
-#     allowed_paths:
-#       - /var/log/nginx
-#     allowed_units:
-#       - nginx.service
-
-hosts: {}
-`
-
-func InitConfig(cfgPath string, force bool) error {
-	if !force {
-		if _, err := os.Stat(cfgPath); err == nil {
-			return fmt.Errorf("%s already exists (use --force to overwrite)", cfgPath)
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-	return os.WriteFile(cfgPath, []byte(StarterConfigYAML), 0o600)
-}
-
 // EnsureEd25519Key returns the single-line authorized_keys public key entry for keyPath,
 // creating a new ed25519 key pair (0700 dir, 0600 private key, 0600 .pub) if missing.
 func EnsureEd25519Key(keyPath string) (pubKeyLine string, created bool, err error) {
@@ -125,6 +89,21 @@ func InstallPublicKey(
 	knownHostsPath string,
 	confirmFn ConfirmHostKeyFunc,
 ) error {
+	// Parse the local private key before connecting so a passphrase-protected key
+	// fails immediately instead of modifying remote authorized_keys first.
+	privBytes, err := os.ReadFile(keyPath) // #nosec G304 -- operator key path.
+	if err != nil {
+		return fmt.Errorf("read private key: %w", err)
+	}
+	signer, err := ssh.ParsePrivateKey(privBytes)
+	if err != nil {
+		var passErr *ssh.PassphraseMissingError
+		if errors.As(err, &passErr) {
+			return fmt.Errorf("existing key %s is passphrase-protected; rlog add requires an unencrypted key (or load it in ssh-agent and add the host manually)", keyPath)
+		}
+		return fmt.Errorf("parse private key: %w", err)
+	}
+
 	pwAuth := []ssh.AuthMethod{
 		ssh.Password(password),
 		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
@@ -160,7 +139,7 @@ func InstallPublicKey(
 
 	quotedKey := policy.ShellQuote(pubKeyLine)
 	installCmd := fmt.Sprintf(
-		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF -- %s ~/.ssh/authorized_keys || printf '%%s\\n' %s >> ~/.ssh/authorized_keys)",
+		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF -- %s ~/.ssh/authorized_keys || (([ -s ~/.ssh/authorized_keys ] && [ -n \"$(tail -c1 ~/.ssh/authorized_keys)\" ] && printf '\\n' >> ~/.ssh/authorized_keys || true) && printf '%%s\\n' %s >> ~/.ssh/authorized_keys))",
 		quotedKey, quotedKey,
 	)
 	out, runErr := sess.CombinedOutput(installCmd)
@@ -172,15 +151,6 @@ func InstallPublicKey(
 		return fmt.Errorf("install public key: %w (%s)", runErr, strings.TrimSpace(string(out)))
 	}
 
-	// Verify key-only authentication works before completing onboarding.
-	privBytes, err := os.ReadFile(keyPath) // #nosec G304 -- operator key path.
-	if err != nil {
-		return fmt.Errorf("read private key for verification: %w", err)
-	}
-	signer, err := ssh.ParsePrivateKey(privBytes)
-	if err != nil {
-		return fmt.Errorf("parse private key for verification: %w", err)
-	}
 	verifyClient, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, nil, false)
 	if err != nil {
 		return fmt.Errorf("key-only verification failed: %w", err)

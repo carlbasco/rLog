@@ -108,26 +108,6 @@ func run() int {
 		}, nil
 	}
 
-	var initForce bool
-	initCmd := &cobra.Command{
-		Use:   "init",
-		Short: "Create a starter config.yaml file in your OS config directory",
-		Args:  wrapArgs(cobra.NoArgs),
-		RunE: func(_ *cobra.Command, _ []string) error {
-			cfgPath, err := config.ResolvePath(opts.configPath)
-			if err != nil {
-				return err
-			}
-			if err = setup.InitConfig(cfgPath, initForce); err != nil {
-				return err
-			}
-			fmt.Printf("Created %s\nNext: run \"rlog add\" to onboard a server.\n", cfgPath)
-			return nil
-		},
-	}
-	initCmd.Flags().BoolVar(&initForce, "force", false, "Overwrite existing config.yaml")
-	root.AddCommand(initCmd)
-
 	var addAuth string
 	addCmd := &cobra.Command{
 		Use:   "add",
@@ -149,12 +129,24 @@ func run() int {
 			if err != nil {
 				return err
 			}
+			var resolvedHost config.HostConfig
+			hasResolved := false
+			if existingCfg, loadErr := config.Load(cfgPath); loadErr == nil {
+				if h, ok := existingCfg.Hosts[args[0]]; ok {
+					resolvedHost = h
+					hasResolved = true
+				}
+			}
 			removed, err := config.RemoveHost(cfgPath, args[0])
 			if err != nil {
 				return err
 			}
-			if removed.UseKeyring && removed.User != "" {
-				if delErr := (vault.KeyringStore{}).Delete(args[0], removed.User); delErr != nil && !errors.Is(delErr, vault.ErrNotFound) {
+			target := removed
+			if hasResolved {
+				target = resolvedHost
+			}
+			if target.UseKeyring && target.User != "" {
+				if delErr := (vault.KeyringStore{}).Delete(args[0], target.User); delErr != nil && !errors.Is(delErr, vault.ErrNotFound) {
 					fmt.Fprintf(os.Stderr, "warning: could not delete OS vault entry: %v\n", delErr)
 				}
 			}
@@ -180,7 +172,7 @@ func run() int {
 			if exists {
 				fmt.Println(cfgPath)
 			} else {
-				fmt.Printf("%s (not created yet — run \"rlog add\" or \"rlog init\")\n", cfgPath)
+				fmt.Printf("%s (not created yet — run \"rlog add\")\n", cfgPath)
 			}
 			return nil
 		},

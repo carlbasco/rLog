@@ -153,7 +153,7 @@ func Load(cfgPath string) (*Config, error) {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, &ConfigError{Msg: fmt.Sprintf("config not found at %s (run \"rlog add\" to add a server or \"rlog init\" to create a starter config)", cfgPath)}
+			return nil, &ConfigError{Msg: fmt.Sprintf("config not found at %s (run \"rlog add\" to add a server)", cfgPath)}
 		}
 		return nil, &ConfigError{Msg: fmt.Sprintf("cannot read %s", cfgPath), Err: err}
 	}

@@ -63,7 +63,7 @@ rlog --help
    # Note: on headless Linux/WSL without a D-Bus keyring daemon, use SSH keys (default) instead.
    rlog add --auth vault
    ```
-   Or create a starter config manually with `rlog init`. (Restart your MCP client after adding/removing hosts.)
+   (Restart your MCP client after adding/removing hosts.)
 
    Config lookup order (always outside your project workspace unless overridden):
    1. `--config <path>`
@@ -124,8 +124,7 @@ Exit codes: `0` success (including `grep` with 0 matches), `1` SSH/runtime error
 
 | CLI Command | MCP Tool | Purpose |
 | --- | --- | --- |
-| `rlog init [--force]` | — | Create a starter `config.yaml` in your OS config dir (CLI-only) |
-| `rlog add [--auth ssh\|vault]` | — | Interactively onboard a server and update `config.yaml` (CLI-only) |
+| `rlog add [--auth ssh\|vault]` | — | Interactively onboard a server and create/update `config.yaml` (CLI-only) |
 | `rlog remove <host>` | — | Remove a host and delete its OS vault credential if present (CLI-only) |
 | `rlog config` | — | Print the resolved `config.yaml` path (CLI-only) |
 | `rlog hosts` | `list_hosts` | List configured host aliases, users, allowed paths, and units |

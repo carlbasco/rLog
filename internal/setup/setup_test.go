@@ -1,31 +1,10 @@
 package setup
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func TestInitConfig(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "rlog", "config.yaml")
-	if err := InitConfig(p, false); err != nil {
-		t.Fatalf("InitConfig failed: %v", err)
-	}
-	if err := InitConfig(p, false); err == nil {
-		t.Fatal("expected error when file already exists without --force")
-	}
-	if err := InitConfig(p, true); err != nil {
-		t.Fatalf("InitConfig --force failed: %v", err)
-	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatalf("read config: %v", err)
-	}
-	if !strings.Contains(string(data), "defaults:") {
-		t.Errorf("starter config missing defaults section")
-	}
-}
 
 func TestEnsureEd25519Key(t *testing.T) {
 	keyPath := filepath.Join(t.TempDir(), ".ssh", "rlog_ed25519")
