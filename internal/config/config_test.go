@@ -350,4 +350,31 @@ hosts:
 	if _, err := Parse(bad); !IsConfigError(err) {
 		t.Errorf("expected ConfigError for traversal via {host}, got %v", err)
 	}
+
+	// Empty {user} placeholder must fail closed instead of widening /var/{user} to /var/.
+	emptyUser := []byte(`
+hosts:
+  sys:
+    use_system_ssh: true
+    ssh_alias: sys-box
+    allowed_paths:
+      - /var/{user}
+`)
+	if _, err := Parse(emptyUser); !IsConfigError(err) {
+		t.Errorf("expected ConfigError for empty {user} placeholder, got %v", err)
+	}
+
+	// Invalid user on use_system_ssh host must be rejected.
+	badSysUser := []byte(`
+hosts:
+  sys:
+    use_system_ssh: true
+    ssh_alias: sys-box
+    user: -oProxyCommand=id
+    allowed_paths:
+      - /var/log
+`)
+	if _, err := Parse(badSysUser); !IsConfigError(err) {
+		t.Errorf("expected ConfigError for invalid user on use_system_ssh host, got %v", err)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rlog/internal/audit"
 	"rlog/internal/config"
@@ -572,9 +573,19 @@ func (r *Reader) remoteCmdError(op string, res sshclient.RunResult) error {
 		msg, _ = r.Redactor.Redact(msg)
 	}
 	if len(msg) > 256 {
-		msg = msg[:256]
+		msg = truncateUTF8(msg, 256)
 	}
 	return &RemoteError{Msg: fmt.Sprintf("%s failed (exit %d): %s", op, res.ExitCode, msg)}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }
 
 func filterListOutput(stdout, glob string, limit int) string {

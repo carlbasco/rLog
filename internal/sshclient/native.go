@@ -223,8 +223,8 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault
 				}
 			} else if secret != "" {
 				methods = append(methods, ssh.Password(secret))
-				methods = append(methods, ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
-					if len(questions) == 1 {
+				methods = append(methods, ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+					if len(questions) == 1 && len(echos) == 1 && !echos[0] {
 						return []string{secret}, nil
 					}
 					return nil, nil

@@ -333,3 +333,13 @@ func TestUserOverrideAllowlist(t *testing.T) {
 		t.Fatalf("expected PolicyError for disallowed user root, got %v", err)
 	}
 }
+
+func TestTruncateUTF8(t *testing.T) {
+	s := "abc€def" // '€' is 3 bytes (indices 3,4,5)
+	if got := truncateUTF8(s, 4); got != "abc" {
+		t.Errorf("truncateUTF8(%q, 4) = %q, want abc", s, got)
+	}
+	if got := truncateUTF8(s, 6); got != "abc€" {
+		t.Errorf("truncateUTF8(%q, 6) = %q, want abc€", s, got)
+	}
+}

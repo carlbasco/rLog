@@ -127,8 +127,8 @@ func InstallPublicKey(
 ) error {
 	pwAuth := []ssh.AuthMethod{
 		ssh.Password(password),
-		ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
-			if len(questions) == 1 {
+		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+			if len(questions) == 1 && len(echos) == 1 && !echos[0] {
 				return []string{password}, nil
 			}
 			return nil, nil
@@ -146,12 +146,29 @@ func InstallPublicKey(
 	}
 	defer func() { _ = sess.Close() }()
 
+	cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cmdCancel()
+	stopCancel := make(chan struct{})
+	go func() {
+		select {
+		case <-cmdCtx.Done():
+			_ = sess.Close()
+			_ = client.Close()
+		case <-stopCancel:
+		}
+	}()
+
 	quotedKey := policy.ShellQuote(pubKeyLine)
 	installCmd := fmt.Sprintf(
 		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF -- %s ~/.ssh/authorized_keys || printf '%%s\\n' %s >> ~/.ssh/authorized_keys)",
 		quotedKey, quotedKey,
 	)
-	if out, runErr := sess.CombinedOutput(installCmd); runErr != nil {
+	out, runErr := sess.CombinedOutput(installCmd)
+	close(stopCancel)
+	if cmdCtx.Err() != nil {
+		return fmt.Errorf("install public key timed out: %w", cmdCtx.Err())
+	}
+	if runErr != nil {
 		return fmt.Errorf("install public key: %w (%s)", runErr, strings.TrimSpace(string(out)))
 	}
 
@@ -183,8 +200,8 @@ func VerifyVaultLogin(
 ) error {
 	pwAuth := []ssh.AuthMethod{
 		ssh.Password(password),
-		ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
-			if len(questions) == 1 {
+		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+			if len(questions) == 1 && len(echos) == 1 && !echos[0] {
 				return []string{password}, nil
 			}
 			return nil, nil
@@ -294,11 +311,20 @@ func trustOnFirstUseCallback(knownHostsPath string, confirmFn ConfirmHostKeyFunc
 			return errors.New("host key not trusted by user")
 		}
 		line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
+		needsNewline := false
+		if existingBytes, readErr := os.ReadFile(knownHostsPath); readErr == nil && len(existingBytes) > 0 && existingBytes[len(existingBytes)-1] != '\n' { // #nosec G304 -- operator known_hosts path.
+			needsNewline = true
+		}
 		f, err := os.OpenFile(knownHostsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- operator known_hosts path.
 		if err != nil {
 			return fmt.Errorf("open known_hosts: %w", err)
 		}
 		defer func() { _ = f.Close() }()
+		if needsNewline {
+			if _, err = fmt.Fprintln(f); err != nil {
+				return fmt.Errorf("append known_hosts newline: %w", err)
+			}
+		}
 		if _, err = fmt.Fprintln(f, line); err != nil {
 			return fmt.Errorf("append known_hosts: %w", err)
 		}

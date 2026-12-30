@@ -472,7 +472,15 @@ func runAddServer(ctx context.Context, explicitCfgPath string, authMode string) 
 	if err != nil {
 		return err
 	}
+	var prevHost config.HostConfig
+	hasPrev := false
 	if config.HostExists(cfgPath, alias) {
+		if existingCfg, loadErr := config.Load(cfgPath); loadErr == nil {
+			if ph, ok := existingCfg.Hosts[alias]; ok {
+				prevHost = ph
+				hasPrev = true
+			}
+		}
 		ans, readErr := promptLine(in, fmt.Sprintf("Host %q already exists in %s. Overwrite? [y/N]", alias, cfgPath), "n")
 		if readErr != nil {
 			return readErr
@@ -571,7 +579,13 @@ func runAddServer(ctx context.Context, explicitCfgPath string, authMode string) 
 	}
 
 	if err = config.UpsertHost(cfgPath, alias, hostCfg); err != nil {
+		if hostCfg.UseKeyring {
+			_ = (vault.KeyringStore{}).Delete(alias, user)
+		}
 		return err
+	}
+	if hasPrev && prevHost.UseKeyring && (!hostCfg.UseKeyring || prevHost.User != user) && prevHost.User != "" {
+		_ = (vault.KeyringStore{}).Delete(alias, prevHost.User)
 	}
 	fmt.Printf("Saved host %q to %s\n", alias, cfgPath)
 	return nil

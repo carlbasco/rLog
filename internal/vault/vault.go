@@ -2,6 +2,7 @@ package vault
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/zalando/go-keyring"
@@ -20,7 +21,7 @@ type Store interface {
 type KeyringStore struct{}
 
 func accountKey(alias, user string) string {
-	return alias + ":" + user
+	return fmt.Sprintf("%d:%s:%d:%s", len(alias), alias, len(user), user)
 }
 
 func (k KeyringStore) Get(alias, user string) (string, error) {

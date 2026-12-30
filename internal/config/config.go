@@ -198,7 +198,9 @@ func Parse(data []byte) (*Config, error) {
 	if err := cfg.applyProfiles(); err != nil {
 		return nil, err
 	}
-	cfg.applyDefaults()
+	if err := cfg.applyDefaults(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -277,7 +279,7 @@ func (c *Config) validateRawDefaults() error {
 	return nil
 }
 
-func (c *Config) applyDefaults() {
+func (c *Config) applyDefaults() error {
 	if c.Defaults.ConnectTimeout == 0 {
 		c.Defaults.ConnectTimeout = DefaultConnectTimeout
 	}
@@ -322,6 +324,9 @@ func (c *Config) applyDefaults() {
 		if len(h.AllowedPaths) > 0 {
 			expanded := make([]string, len(h.AllowedPaths))
 			for i, p := range h.AllowedPaths {
+				if strings.Contains(p, "{user}") && h.User == "" {
+					return &ConfigError{Msg: fmt.Sprintf("host %q uses {user} in allowed_paths entry %q but has empty user", name, p)}
+				}
 				p = strings.ReplaceAll(p, "{host}", name)
 				p = strings.ReplaceAll(p, "{user}", h.User)
 				expanded[i] = p
@@ -330,6 +335,7 @@ func (c *Config) applyDefaults() {
 		}
 		c.Hosts[name] = h
 	}
+	return nil
 }
 
 func (c *Config) Validate() error {
@@ -392,6 +398,11 @@ func ValidateHostEntry(name string, h HostConfig) error {
 	if h.UseSystemSSH {
 		if h.UseKeyring {
 			return &ConfigError{Msg: fmt.Sprintf("host %q cannot set both use_system_ssh and use_keyring", name)}
+		}
+		if h.User != "" {
+			if err := validateUsername(h.User); err != nil {
+				return &ConfigError{Msg: fmt.Sprintf("host %q has invalid user %q: %v", name, h.User, err)}
+			}
 		}
 		if strings.TrimSpace(h.SSHAlias) == "" {
 			return &ConfigError{Msg: fmt.Sprintf("host %q has use_system_ssh=true but empty ssh_alias", name)}
@@ -563,6 +574,7 @@ func findMapValue(m *yaml.Node, key string) *yaml.Node {
 
 func ensureMapKey(m *yaml.Node, key string) *yaml.Node {
 	if existing := findMapValue(m, key); existing != nil && existing.Kind == yaml.MappingNode {
+		existing.Style = 0
 		return existing
 	}
 	val := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
