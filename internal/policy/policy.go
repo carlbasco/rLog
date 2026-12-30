@@ -1,0 +1,181 @@
+package policy
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+
+	"rlog/internal/config"
+)
+
+type PolicyError struct {
+	Msg string
+}
+
+func (e *PolicyError) Error() string {
+	return fmt.Sprintf("policy error: %s", e.Msg)
+}
+
+func IsPolicyError(err error) bool {
+	var pe *PolicyError
+	return errors.As(err, &pe)
+}
+
+var validPriorities = map[string]bool{
+	"emerg":   true,
+	"alert":   true,
+	"crit":    true,
+	"err":     true,
+	"warning": true,
+	"notice":  true,
+	"info":    true,
+	"debug":   true,
+	"0":       true,
+	"1":       true,
+	"2":       true,
+	"3":       true,
+	"4":       true,
+	"5":       true,
+	"6":       true,
+	"7":       true,
+}
+
+func ValidateHost(cfg *config.Config, alias string) (config.HostConfig, error) {
+	if err := rejectControlChars(alias, "host"); err != nil {
+		return config.HostConfig{}, err
+	}
+	h, ok := cfg.Hosts[alias]
+	if !ok {
+		return config.HostConfig{}, &PolicyError{Msg: fmt.Sprintf("host %q is not in allowlist", alias)}
+	}
+	return h, nil
+}
+
+// Always uses POSIX path.Clean (not path/filepath) so Windows builds preserve "/".
+func ValidatePath(hostCfg config.HostConfig, rawPath string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", &PolicyError{Msg: "path cannot be empty"}
+	}
+	if err := rejectControlChars(rawPath, "path"); err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		return "", &PolicyError{Msg: fmt.Sprintf("path %q must be absolute", rawPath)}
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." {
+			return "", &PolicyError{Msg: fmt.Sprintf("path %q must not contain '..'", rawPath)}
+		}
+	}
+
+	cleaned := path.Clean(rawPath)
+	for _, allowed := range hostCfg.AllowedPaths {
+		base := path.Clean(allowed)
+		if base == "/" {
+			// Fail closed: root "/" must never grant unrestricted read access.
+			continue
+		}
+		if cleaned == base || strings.HasPrefix(cleaned, base+"/") {
+			return cleaned, nil
+		}
+	}
+	return "", &PolicyError{Msg: fmt.Sprintf("path %q is outside allowed_paths", rawPath)}
+}
+
+func ValidateResolvedPath(hostCfg config.HostConfig, resolved string) (string, error) {
+	trimmed := strings.TrimRight(resolved, "\r\n")
+	if trimmed == "" {
+		return "", &PolicyError{Msg: "resolved path is empty"}
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", &PolicyError{Msg: "resolved path contains unexpected newline"}
+	}
+	cleaned, err := ValidatePath(hostCfg, trimmed)
+	if err != nil {
+		return "", &PolicyError{Msg: "resolved symlink target is outside allowed_paths"}
+	}
+	return cleaned, nil
+}
+
+func ValidateUnit(hostCfg config.HostConfig, unit string) (string, error) {
+	if strings.TrimSpace(unit) == "" {
+		return "", &PolicyError{Msg: "unit cannot be empty"}
+	}
+	if err := rejectControlChars(unit, "unit"); err != nil {
+		return "", err
+	}
+	for _, allowed := range hostCfg.AllowedUnits {
+		if unit == allowed {
+			return unit, nil
+		}
+	}
+	return "", &PolicyError{Msg: fmt.Sprintf("unit %q is not in allowed_units", unit)}
+}
+
+func ValidateGlob(glob string) error {
+	if glob == "" {
+		return nil
+	}
+	if err := rejectControlChars(glob, "glob"); err != nil {
+		return err
+	}
+	if strings.Contains(glob, "/") {
+		return &PolicyError{Msg: "glob must match filenames only and must not contain '/'"}
+	}
+	if _, err := path.Match(glob, ""); err != nil {
+		return &PolicyError{Msg: fmt.Sprintf("invalid glob pattern %q", glob)}
+	}
+	return nil
+}
+
+func ValidateSince(since string) error {
+	if since == "" {
+		return nil
+	}
+	return rejectControlChars(since, "since")
+}
+
+func ValidatePriority(priority string) error {
+	if priority == "" {
+		return nil
+	}
+	if err := rejectControlChars(priority, "priority"); err != nil {
+		return err
+	}
+	if !validPriorities[strings.ToLower(priority)] {
+		return &PolicyError{Msg: fmt.Sprintf("invalid priority %q", priority)}
+	}
+	return nil
+}
+
+func ValidatePattern(pattern string) error {
+	if pattern == "" {
+		return &PolicyError{Msg: "pattern cannot be empty"}
+	}
+	return rejectControlChars(pattern, "pattern")
+}
+
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func ClampInt(val, defaultVal, maxVal int) int {
+	if val <= 0 {
+		val = defaultVal
+	}
+	if maxVal > 0 && val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
+func rejectControlChars(s, field string) error {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == 0 || b == '\r' || b == '\n' || b < 0x20 || b == 0x7f {
+			return &PolicyError{Msg: fmt.Sprintf("%s contains invalid control character", field)}
+		}
+	}
+	return nil
+}

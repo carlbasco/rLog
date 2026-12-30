@@ -1,0 +1,10 @@
+# Built binaries
+/rlog
+/rlog.exe
+
+# Local config (never commit real host configs)
+config.yaml
+
+# Logs and test coverage
+*.log
+coverage.out

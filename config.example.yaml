@@ -1,0 +1,43 @@
+# Copy this file to your OS config directory (outside any git repo or workspace):
+#   Linux / macOS: ~/.config/rlog/config.yaml
+#   Windows:       %APPDATA%\rlog\config.yaml
+#
+# Do NOT store passwords, private keys, or passphrases in this file.
+# See SSH_SETUP.md to configure SSH keys and ssh-agent.
+
+defaults:
+  connect_timeout: 5s
+  cmd_timeout: 15s
+  max_lines: 200
+  max_bytes: 65536 # 64 KB cap per call
+  redact_secrets: true
+  # audit_log: ~/.config/rlog/audit.log # optional JSONL audit log file (off by default)
+
+# Patterns may optionally use a named group (?P<prefix>...) to keep the key/prefix
+# visible and redact only the value. Plain (...) groups redact the entire match.
+redact_patterns:
+  - '(?i)(?P<prefix>bearer\s+)[a-z0-9\-._~+/]+=*'
+  - '(?i)(?P<prefix>(?:api[_-]?key|token|secret|password)(?:\s*=\s*|["'']\s*:\s*|\s*:\s+))(?:"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|[^\s"''&#]+|"(?:\\.|[^"\\])*$|''(?:\\.|[^''\\])*$)'
+  - 'AKIA[0-9A-Z]{16}'
+  - '-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)'
+
+hosts:
+  prod-api:
+    hostname: 10.0.1.20
+    port: 22
+    user: logreader # dedicated read-only user on remote host
+    key_path: ~/.ssh/id_ed25519
+    use_agent: true
+    known_hosts: ~/.ssh/known_hosts
+    allowed_paths:
+      - /var/log/nginx
+      - /srv/api/logs
+    allowed_units: # allowlist for journalctl
+      - nginx.service
+      - api.service
+
+  staging:
+    use_system_ssh: true # delegates to local `ssh` binary (~/.ssh/config, ProxyJump)
+    ssh_alias: staging-box
+    allowed_paths:
+      - /var/log

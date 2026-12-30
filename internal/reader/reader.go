@@ -1,0 +1,562 @@
+package reader
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"time"
+
+	"rlog/internal/audit"
+	"rlog/internal/config"
+	"rlog/internal/policy"
+	"rlog/internal/redact"
+	"rlog/internal/sshclient"
+)
+
+const (
+	defaultListLimit   = 100
+	maxListLimit       = 1000
+	defaultLines       = 100
+	defaultGrepMatches = 50
+	maxGrepMatches     = 500
+	maxGrepContext     = 5
+)
+
+type HostInfo struct {
+	Name         string   `json:"name"`
+	AllowedPaths []string `json:"allowed_paths"`
+	AllowedUnits []string `json:"allowed_units,omitempty"`
+}
+
+type ReadResult struct {
+	Host      string `json:"host"`
+	Target    string `json:"target"`
+	Truncated bool   `json:"truncated"`
+	Redacted  bool   `json:"redacted"`
+	Bytes     int    `json:"bytes"`
+	Content   string `json:"content"`
+}
+
+type ListRequest struct {
+	Host  string `json:"host" jsonschema:"Configured host alias"`
+	Dir   string `json:"dir,omitempty" jsonschema:"Remote directory inside allowed_paths (defaults to first allowed path)"`
+	Glob  string `json:"glob,omitempty" jsonschema:"Optional filename glob filter (e.g. *.log)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of entries to return (default 100)"`
+}
+
+type TailRequest struct {
+	Host  string `json:"host" jsonschema:"Configured host alias"`
+	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
+	Lines int    `json:"lines,omitempty" jsonschema:"Number of trailing lines (default 100)"`
+}
+
+type HeadRequest struct {
+	Host  string `json:"host" jsonschema:"Configured host alias"`
+	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
+	Lines int    `json:"lines,omitempty" jsonschema:"Number of leading lines (default 100)"`
+}
+
+type ReadRequest struct {
+	Host  string `json:"host" jsonschema:"Configured host alias"`
+	Path  string `json:"path" jsonschema:"Absolute remote log file path"`
+	Start int    `json:"start" jsonschema:"1-indexed start line number"`
+	End   int    `json:"end" jsonschema:"1-indexed inclusive end line number"`
+}
+
+type GrepRequest struct {
+	Host         string `json:"host" jsonschema:"Configured host alias"`
+	Path         string `json:"path" jsonschema:"Absolute remote log file path (.gz uses zgrep)"`
+	Pattern      string `json:"pattern" jsonschema:"Search pattern"`
+	IgnoreCase   bool   `json:"ignore_case,omitempty" jsonschema:"Case-insensitive match"`
+	FixedStrings bool   `json:"fixed_strings,omitempty" jsonschema:"Treat pattern as literal text"`
+	Context      int    `json:"context,omitempty" jsonschema:"Context lines around each match (max 5)"`
+	MaxMatches   int    `json:"max_matches,omitempty" jsonschema:"Maximum matching lines (default 50)"`
+}
+
+type JournalRequest struct {
+	Host     string `json:"host" jsonschema:"Configured host alias"`
+	Unit     string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
+	Lines    int    `json:"lines,omitempty" jsonschema:"Number of journal entries (default 100)"`
+	Since    string `json:"since,omitempty" jsonschema:"Optional journalctl --since expression"`
+	Priority string `json:"priority,omitempty" jsonschema:"Optional priority level (emerg..debug or 0..7)"`
+}
+
+type StatusRequest struct {
+	Host string `json:"host" jsonschema:"Configured host alias"`
+}
+
+type ServiceStatusRequest struct {
+	Host string `json:"host" jsonschema:"Configured host alias"`
+	Unit string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
+}
+
+type Reader struct {
+	Cfg             *config.Config
+	Runner          sshclient.Runner
+	Redactor        *redact.Redactor
+	Audit           *audit.Logger
+	Mode            string // "cli" or "mcp"
+	TimeoutOverride time.Duration
+}
+
+func (r *Reader) Hosts() []HostInfo {
+	names := make([]string, 0, len(r.Cfg.Hosts))
+	for name := range r.Cfg.Hosts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]HostInfo, 0, len(names))
+	for _, name := range names {
+		h := r.Cfg.Hosts[name]
+		out = append(out, HostInfo{
+			Name:         name,
+			AllowedPaths: append([]string(nil), h.AllowedPaths...),
+			AllowedUnits: append([]string(nil), h.AllowedUnits...),
+		})
+	}
+	return out
+}
+
+func (r *Reader) List(ctx context.Context, req ListRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "ls", req.Dir, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	dir := req.Dir
+	if dir == "" {
+		dir = hostCfg.AllowedPaths[0]
+	}
+	if err = policy.ValidateGlob(req.Glob); err != nil {
+		r.recordAudit(req.Host, "ls", dir, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	limit := policy.ClampInt(req.Limit, defaultListLimit, maxListLimit)
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	resolved, err := r.resolveSafePath(ctx, hostCfg, dir)
+	if err != nil {
+		r.recordAudit(req.Host, "ls", dir, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	cmd := fmt.Sprintf("ls -1 -- %s", policy.ShellQuote(resolved))
+	res, err := r.Runner.Run(ctx, hostCfg, cmd, r.Cfg.Defaults.MaxBytes)
+	if err != nil {
+		r.recordAudit(req.Host, "ls", resolved, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if res.ExitCode != 0 {
+		err = r.remoteCmdError("ls", res)
+		r.recordAudit(req.Host, "ls", resolved, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	content := filterListOutput(res.Stdout, req.Glob, limit)
+	result := r.finalize(req.Host, resolved, content, res.Truncated)
+	r.recordAudit(req.Host, "ls", resolved, result.Bytes, result.Truncated, nil, start)
+	return result, nil
+}
+
+func (r *Reader) Tail(ctx context.Context, req TailRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "tail", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	lines := policy.ClampInt(req.Lines, defaultLines, r.Cfg.Defaults.MaxLines)
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	resolved, err := r.resolveSafePath(ctx, hostCfg, req.Path)
+	if err != nil {
+		r.recordAudit(req.Host, "tail", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	cmd := fmt.Sprintf("tail -n %d -- %s", lines, policy.ShellQuote(resolved))
+	return r.runRead(ctx, hostCfg, req.Host, "tail", resolved, cmd, nil, false, start)
+}
+
+func (r *Reader) Head(ctx context.Context, req HeadRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "head", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	lines := policy.ClampInt(req.Lines, defaultLines, r.Cfg.Defaults.MaxLines)
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	resolved, err := r.resolveSafePath(ctx, hostCfg, req.Path)
+	if err != nil {
+		r.recordAudit(req.Host, "head", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	cmd := fmt.Sprintf("head -n %d -- %s", lines, policy.ShellQuote(resolved))
+	return r.runRead(ctx, hostCfg, req.Host, "head", resolved, cmd, nil, false, start)
+}
+
+func (r *Reader) Read(ctx context.Context, req ReadRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "read", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if req.Start < 1 {
+		err = &policy.PolicyError{Msg: "start line must be >= 1"}
+		r.recordAudit(req.Host, "read", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	end := req.End
+	if end <= 0 {
+		if req.Start > math.MaxInt-(r.Cfg.Defaults.MaxLines-1) {
+			end = math.MaxInt
+		} else {
+			end = req.Start + r.Cfg.Defaults.MaxLines - 1
+		}
+	}
+	if end < req.Start {
+		err = &policy.PolicyError{Msg: "end line must be >= start line"}
+		r.recordAudit(req.Host, "read", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if end-req.Start >= r.Cfg.Defaults.MaxLines {
+		end = req.Start + r.Cfg.Defaults.MaxLines - 1
+	}
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	resolved, err := r.resolveSafePath(ctx, hostCfg, req.Path)
+	if err != nil {
+		r.recordAudit(req.Host, "read", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	// `;Nq` makes sed stop immediately after printing line `end` instead of
+	// scanning the rest of a multi-GB log file to EOF.
+	cmd := fmt.Sprintf("sed -n '%d,%dp;%dq' -- %s", req.Start, end, end, policy.ShellQuote(resolved))
+	return r.runRead(ctx, hostCfg, req.Host, "read", resolved, cmd, nil, false, start)
+}
+
+func (r *Reader) Grep(ctx context.Context, req GrepRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "grep", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if err = policy.ValidatePattern(req.Pattern); err != nil {
+		r.recordAudit(req.Host, "grep", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	maxMatches := policy.ClampInt(req.MaxMatches, defaultGrepMatches, maxGrepMatches)
+	ctxLines := req.Context
+	if ctxLines < 0 {
+		ctxLines = 0
+	}
+	if ctxLines > maxGrepContext {
+		ctxLines = maxGrepContext
+	}
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	resolved, err := r.resolveSafePath(ctx, hostCfg, req.Path)
+	if err != nil {
+		r.recordAudit(req.Host, "grep", req.Path, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	bin := "grep"
+	if strings.HasSuffix(strings.ToLower(resolved), ".gz") {
+		bin = "zgrep"
+	}
+	args := []string{bin, "-n", fmt.Sprintf("-m %d", maxMatches)}
+	if req.IgnoreCase {
+		args = append(args, "-i")
+	}
+	if req.FixedStrings {
+		args = append(args, "-F")
+	}
+	if ctxLines > 0 {
+		args = append(args, fmt.Sprintf("-C %d", ctxLines))
+	}
+	args = append(args, "--", policy.ShellQuote(req.Pattern), policy.ShellQuote(resolved))
+	cmd := strings.Join(args, " ")
+
+	// grep/zgrep returns exit code 1 when zero lines match (not an error).
+	return r.runRead(ctx, hostCfg, req.Host, "grep", resolved, cmd, func(code int) bool { return code == 1 }, true, start)
+}
+
+func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "journal", req.Unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	unit, err := policy.ValidateUnit(hostCfg, req.Unit)
+	if err != nil {
+		r.recordAudit(req.Host, "journal", req.Unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if err := policy.ValidateSince(req.Since); err != nil {
+		r.recordAudit(req.Host, "journal", unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if err := policy.ValidatePriority(req.Priority); err != nil {
+		r.recordAudit(req.Host, "journal", unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	lines := policy.ClampInt(req.Lines, defaultLines, r.Cfg.Defaults.MaxLines)
+
+	args := []string{"journalctl", "--no-pager", "-u", policy.ShellQuote(unit), fmt.Sprintf("-n %d", lines)}
+	if req.Since != "" {
+		args = append(args, "--since="+policy.ShellQuote(req.Since))
+	}
+	if req.Priority != "" {
+		args = append(args, "--priority="+policy.ShellQuote(req.Priority))
+	}
+	cmd := strings.Join(args, " ")
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	return r.runRead(ctx, hostCfg, req.Host, "journal", unit, cmd, nil, false, start)
+}
+
+// Status runs three strictly fixed, read-only health commands (no user-supplied args)
+// separately so server-side ForceCommand wrappers can allowlist each exact literal.
+func (r *Reader) Status(ctx context.Context, req StatusRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "status", "system", 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	checks := []struct {
+		label string
+		cmd   string
+	}{
+		{"uptime", "uptime"},
+		{"disk", "df -h -l"},
+		{"memory", "free -h"},
+	}
+
+	var b strings.Builder
+	remaining := r.Cfg.Defaults.MaxBytes
+	truncated := false
+
+	for _, c := range checks {
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		res, err := r.Runner.Run(ctx, hostCfg, c.cmd, remaining)
+		if err != nil {
+			r.recordAudit(req.Host, "status", "system", 0, false, err, start)
+			return ReadResult{}, err
+		}
+		if res.ExitCode != 0 {
+			err = r.remoteCmdError(c.label, res)
+			r.recordAudit(req.Host, "status", "system", 0, false, err, start)
+			return ReadResult{}, err
+		}
+		section := fmt.Sprintf("=== %s ===\n%s\n", c.label, strings.TrimRight(res.Stdout, "\r\n"))
+		if int64(len(section)) > remaining {
+			b.WriteString(section[:remaining])
+			truncated = true
+			break
+		}
+		b.WriteString(section)
+		remaining -= int64(len(section))
+		if res.Truncated {
+			truncated = true
+			break
+		}
+	}
+
+	result := r.finalize(req.Host, "system", b.String(), truncated)
+	r.recordAudit(req.Host, "status", "system", result.Bytes, result.Truncated, nil, start)
+	return result, nil
+}
+
+func (r *Reader) ServiceStatus(ctx context.Context, req ServiceStatusRequest) (ReadResult, error) {
+	start := time.Now()
+	hostCfg, err := policy.ValidateHost(r.Cfg, req.Host)
+	if err != nil {
+		r.recordAudit(req.Host, "service", req.Unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	unit, err := policy.ValidateUnit(hostCfg, req.Unit)
+	if err != nil {
+		r.recordAudit(req.Host, "service", req.Unit, 0, false, err, start)
+		return ReadResult{}, err
+	}
+
+	ctx, cancel := r.withTimeout(ctx)
+	defer cancel()
+
+	cmd := fmt.Sprintf("systemctl status --no-pager --lines=0 -- %s", policy.ShellQuote(unit))
+	// systemctl returns 3 for inactive/dead and 4 for unit not found; both produce readable output.
+	return r.runRead(ctx, hostCfg, req.Host, "service", unit, cmd, func(code int) bool {
+		return code == 3 || code == 4
+	}, false, start)
+}
+
+func (r *Reader) resolveSafePath(ctx context.Context, hostCfg config.HostConfig, rawPath string) (string, error) {
+	cleaned, err := policy.ValidatePath(hostCfg, rawPath)
+	if err != nil {
+		return "", err
+	}
+	res, err := r.Runner.Run(ctx, hostCfg, "realpath -e -- "+policy.ShellQuote(cleaned), 4096)
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", r.remoteCmdError("realpath", res)
+	}
+	return policy.ValidateResolvedPath(hostCfg, res.Stdout)
+}
+
+func (r *Reader) runRead(
+	ctx context.Context,
+	hostCfg config.HostConfig,
+	hostAlias, op, target, cmd string,
+	allowExit func(int) bool,
+	clearOnNonZero bool,
+	start time.Time,
+) (ReadResult, error) {
+	res, err := r.Runner.Run(ctx, hostCfg, cmd, r.Cfg.Defaults.MaxBytes)
+	if err != nil {
+		r.recordAudit(hostAlias, op, target, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	if res.ExitCode != 0 && (allowExit == nil || !allowExit(res.ExitCode)) {
+		err = r.remoteCmdError(op, res)
+		r.recordAudit(hostAlias, op, target, 0, false, err, start)
+		return ReadResult{}, err
+	}
+	stdout := res.Stdout
+	if clearOnNonZero && res.ExitCode != 0 {
+		stdout = ""
+	}
+	if !clearOnNonZero && res.ExitCode != 0 && stdout == "" && res.Stderr != "" {
+		stdout = res.Stderr
+	}
+	result := r.finalize(hostAlias, target, stdout, res.Truncated)
+	r.recordAudit(hostAlias, op, target, result.Bytes, result.Truncated, nil, start)
+	return result, nil
+}
+
+func (r *Reader) finalize(hostAlias, target, content string, truncated bool) ReadResult {
+	redacted := false
+	if r.Redactor != nil {
+		content, redacted = r.Redactor.Redact(content)
+	}
+	return ReadResult{
+		Host:      hostAlias,
+		Target:    target,
+		Truncated: truncated,
+		Redacted:  redacted,
+		Bytes:     len(content),
+		Content:   content,
+	}
+}
+
+func (r *Reader) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := r.Cfg.Defaults.CmdTimeout
+	if r.TimeoutOverride > 0 && r.TimeoutOverride < timeout {
+		timeout = r.TimeoutOverride
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (r *Reader) recordAudit(host, op, target string, bytes int, truncated bool, err error, start time.Time) {
+	if r.Audit == nil {
+		return
+	}
+	mode := r.Mode
+	if mode == "" {
+		mode = "cli"
+	}
+	entry := audit.Entry{
+		Mode:       mode,
+		Host:       host,
+		Op:         op,
+		Target:     target,
+		Bytes:      bytes,
+		Truncated:  truncated,
+		OK:         err == nil,
+		DurationMS: time.Since(start).Milliseconds(),
+	}
+	if err != nil {
+		msg := err.Error()
+		if r.Redactor != nil {
+			msg, _ = r.Redactor.Redact(msg)
+		}
+		entry.Error = msg
+	}
+	if logErr := r.Audit.Log(entry); logErr != nil {
+		fmt.Fprintf(os.Stderr, "rlog: audit log write failed: %v\n", logErr)
+	}
+}
+
+func (r *Reader) remoteCmdError(op string, res sshclient.RunResult) error {
+	msg := strings.TrimSpace(res.Stderr)
+	if msg == "" {
+		return fmt.Errorf("%s failed with exit code %d", op, res.ExitCode)
+	}
+	if r.Redactor != nil {
+		msg, _ = r.Redactor.Redact(msg)
+	}
+	if len(msg) > 256 {
+		msg = msg[:256]
+	}
+	return fmt.Errorf("%s failed (exit %d): %s", op, res.ExitCode, msg)
+}
+
+func filterListOutput(stdout, glob string, limit int) string {
+	lines := strings.Split(stdout, "\n")
+	var out []string
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		if glob != "" {
+			matched, err := path.Match(glob, path.Base(line))
+			if err != nil || !matched {
+				continue
+			}
+		}
+		out = append(out, line)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "\n") + "\n"
+}
