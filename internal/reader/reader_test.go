@@ -173,6 +173,114 @@ func TestGrepUsesExtendedRegexAndTextMode(t *testing.T) {
 	}
 }
 
+func TestGrepRedactionAndSeparatedMatchLimit(t *testing.T) {
+	cases := []struct {
+		name       string
+		output     string
+		want       string
+		context    int
+		maxMatches int
+		truncated  bool
+	}{
+		{
+			name:   "secrets at start of matching lines",
+			output: "1:password=abc#SecretTail\n2:token=SecretToken\n3:pwd:PrivateValue\n",
+			want:   "1:password=[REDACTED]\n2:token=[REDACTED]\n3:pwd:[REDACTED]\n",
+		},
+		{
+			name:       "separated context groups report omitted matches",
+			output:     "1-before\n2:ERROR first\n3-after\n--\n8-before\n9:ERROR second\n10-after\n",
+			want:       "1-before\n2:ERROR first\n3-after\n",
+			context:    1,
+			maxMatches: 1,
+			truncated:  true,
+		},
+	}
+	for _, directory := range []bool{false, true} {
+		mode := "file"
+		if directory {
+			mode = "directory"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				const dir = "/var/log/nginx"
+				const file = dir + "/app.log"
+				r, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
+					switch {
+					case cmd == "realpath -e -- '"+dir+"'":
+						return sshclient.RunResult{Stdout: dir + "\n"}, nil
+					case cmd == "realpath -e -- '"+file+"'":
+						return sshclient.RunResult{Stdout: file + "\n"}, nil
+					case strings.HasPrefix(cmd, "test -d "):
+						if directory {
+							return sshclient.RunResult{}, nil
+						}
+						return sshclient.RunResult{ExitCode: 1}, nil
+					case strings.HasPrefix(cmd, "test -f "):
+						return sshclient.RunResult{}, nil
+					case strings.HasPrefix(cmd, "find "):
+						return sshclient.RunResult{Stdout: "100\tf\t100\tapp.log\x00"}, nil
+					case strings.Contains(cmd, "grep -n "):
+						return sshclient.RunResult{Stdout: tc.output, Stderr: "\nrlog-exit:0\n"}, nil
+					default:
+						t.Fatalf("unexpected remote command: %s", cmd)
+						return sshclient.RunResult{}, nil
+					}
+				})
+				target := file
+				want := tc.want
+				if directory {
+					target = dir
+					want = "app.log:" + strings.ReplaceAll(strings.TrimSuffix(want, "\n"), "\n", "\napp.log:") + "\n"
+				}
+				res, err := r.Grep(context.Background(), GrepRequest{
+					Host: "prod", Path: target, Pattern: "password|token|pwd|ERROR",
+					Context: tc.context, MaxMatches: tc.maxMatches,
+				})
+				if err != nil {
+					t.Fatalf("Grep: %v", err)
+				}
+				if res.Content != want {
+					t.Errorf("content = %q, want %q", res.Content, want)
+				}
+				if res.Truncated != tc.truncated {
+					t.Errorf("truncated = %t, want %t", res.Truncated, tc.truncated)
+				}
+				if tc.truncated && !strings.Contains(strings.Join(res.Notes, " | "), "match limit reached") {
+					t.Errorf("missing match-limit note: %v", res.Notes)
+				}
+				if !tc.truncated && !res.Redacted {
+					t.Error("expected secrets to be marked as redacted")
+				}
+			})
+		}
+	}
+}
+
+func TestTrimGrepFirstReportsAdditionalMatches(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    string
+		context int
+		hit     bool
+	}{
+		{name: "single match with context", input: "1-before\n2:ERROR\n3-after\n", want: "1-before\n2:ERROR\n3-after\n", context: 1},
+		{name: "separated groups", input: "1-before\n2:ERROR\n3-after\n--\n8-before\n9:ERROR\n10-after\n", want: "1-before\n2:ERROR\n3-after\n", context: 1, hit: true},
+		{name: "overlapping context", input: "1:ERROR\n2-between\n3-between\n4:ERROR\n5-after\n", want: "1:ERROR\n2-between\n", context: 1, hit: true},
+		{name: "adjacent matches", input: "1:ERROR\n2:ERROR\n", want: "1:ERROR\n", hit: true},
+		{name: "exact match count", input: "1:ERROR\n", want: "1:ERROR\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, hit := trimGrepFirst(tc.input, 1, tc.context)
+			if got != tc.want || hit != tc.hit {
+				t.Fatalf("trimGrepFirst = (%q, %t), want (%q, %t)", got, hit, tc.want, tc.hit)
+			}
+		})
+	}
+}
+
 func TestGrepExit124ReturnsHardTimeoutError(t *testing.T) {
 	r, _ := newTestReader(t, func(cmd string, _ int64) (sshclient.RunResult, error) {
 		switch {

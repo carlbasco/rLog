@@ -156,7 +156,7 @@ rlog --version
 ## Manage credentials, move PCs, and uninstall
 
 - **Change a password:** Run `rlog add --name my-server` and enter the new password. In MCP mode, `rlog` reads the vault on each connection and tracks rejected passwords by username and password hash, so the updated password works without restarting your AI app.
-- **Update paths or units only:** Run `rlog add --name my-server --path /new/logs` (note: `--path` and `--unit` replace the full list). Your existing login method and profile settings are preserved.
+- **Update paths or units only:** Run `rlog add --name my-server --path /new/logs` (note: `--path` and `--unit` replace the full list). Your existing login method and profile settings are preserved. Use `--unit ""` to clear service access; an explicit `allowed_units: []` overrides units inherited from a profile.
 - **Several config files:** Vault entries are keyed by host alias and username. Two config files that share the same alias and username share the same vault entry, so removing a host from one also deletes the other's saved login.
 - **Move to a new PC:** Copy `config.yaml` (and any SSH key files referenced by `key_path`) to the new machine, then run `rlog add --name <host>` for each host to save credentials in the new OS vault.
 - **Uninstall completely:** Run `rlog remove <host>` for each host (which removes any vault-managed SSH key from the server and deletes OS vault entries), delete `config.yaml` (check `rlog config`) and any `audit.log`, remove the `rlog` entry from your MCP client config, and delete the `rlog` binary. For `key_path` hosts, `rlog remove` never deletes your key file or its `authorized_keys` line on the server — remove that line manually if you want to revoke it.
