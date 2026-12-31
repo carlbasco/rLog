@@ -8,11 +8,11 @@ import (
 
 func testHost() config.HostConfig {
 	return config.HostConfig{
-		Hostname:     "10.0.0.1",
-		Port:         22,
-		User:         "logreader",
-		AllowedPaths: []string{"/var/log", "/srv/api/logs/"},
-		AllowedUnits: []string{"nginx.service", "api.service"},
+		Hostname:        "10.0.0.1",
+		Port:            22,
+		User:            "logreader",
+		AllowedPaths:    []string{"/var/log", "/srv/api/logs/"},
+		AllowedServices: []string{"nginx.service", "api.service"},
 	}
 }
 
@@ -102,13 +102,13 @@ func TestValidateResolvedPath(t *testing.T) {
 	}
 }
 
-func TestValidateUnit(t *testing.T) {
+func TestValidateService(t *testing.T) {
 	h := testHost()
-	if got, err := ValidateUnit(h, "nginx.service"); err != nil || got != "nginx.service" {
+	if got, err := ValidateService(h, "nginx.service"); err != nil || got != "nginx.service" {
 		t.Fatalf("expected nginx.service allowed, got %q, %v", got, err)
 	}
-	if _, err := ValidateUnit(h, "sshd.service"); !IsPolicyError(err) {
-		t.Fatalf("expected policy error for disallowed unit, got %v", err)
+	if _, err := ValidateService(h, "sshd.service"); !IsPolicyError(err) {
+		t.Fatalf("expected policy error for disallowed service, got %v", err)
 	}
 }
 

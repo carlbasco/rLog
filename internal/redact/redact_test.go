@@ -12,11 +12,11 @@ import (
 	"rlog/internal/redact"
 )
 
-func loadPatternsFromExampleConfig(t *testing.T) []string {
+func loadPatternsFromManual(t *testing.T) []string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "MANUAL.md"))
 	if err != nil {
-		t.Fatalf("read config.example.yaml: %v", err)
+		t.Fatalf("read docs/MANUAL.md: %v", err)
 	}
 	var block []string
 	inBlock := false
@@ -38,19 +38,19 @@ func loadPatternsFromExampleConfig(t *testing.T) []string {
 		RedactPatterns []string `yaml:"redact_patterns"`
 	}
 	if err = yaml.Unmarshal([]byte(strings.Join(block, "\n")), &parsed); err != nil {
-		t.Fatalf("parse commented redact_patterns from config.example.yaml: %v", err)
+		t.Fatalf("parse commented redact_patterns from docs/MANUAL.md: %v", err)
 	}
 	if len(parsed.RedactPatterns) != len(config.DefaultRedactPatterns) {
-		t.Fatalf("config.example.yaml has %d patterns, DefaultRedactPatterns has %d", len(parsed.RedactPatterns), len(config.DefaultRedactPatterns))
+		t.Fatalf("docs/MANUAL.md has %d patterns, DefaultRedactPatterns has %d", len(parsed.RedactPatterns), len(config.DefaultRedactPatterns))
 	}
 	return parsed.RedactPatterns
 }
 
 func TestRedactBuiltInAndExamplePatternsMatch(t *testing.T) {
-	examplePatterns := loadPatternsFromExampleConfig(t)
+	examplePatterns := loadPatternsFromManual(t)
 	for i := range examplePatterns {
 		if examplePatterns[i] != config.DefaultRedactPatterns[i] {
-			t.Errorf("pattern %d drifted between config.example.yaml and DefaultRedactPatterns:\nexample: %s\ndefault: %s", i, examplePatterns[i], config.DefaultRedactPatterns[i])
+			t.Errorf("pattern %d drifted between docs/MANUAL.md and DefaultRedactPatterns:\nmanual: %s\ndefault: %s", i, examplePatterns[i], config.DefaultRedactPatterns[i])
 		}
 	}
 

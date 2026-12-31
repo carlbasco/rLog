@@ -79,12 +79,12 @@ func newTestReader(t *testing.T, fn func(cmd string, maxBytes int64) (sshclient.
 		RedactPatterns: config.DefaultRedactPatterns,
 		Hosts: map[string]config.HostConfig{
 			"prod": {
-				Hostname:     "10.0.1.10",
-				Port:         22,
-				User:         "logreader",
-				KeyPath:      "/secret/path/id_ed25519",
-				AllowedPaths: []string{"/var/log/nginx"},
-				AllowedUnits: []string{"nginx.service"},
+				Hostname:        "10.0.1.10",
+				Port:            22,
+				User:            "logreader",
+				KeyPath:         "/secret/path/id_ed25519",
+				AllowedPaths:    []string{"/var/log/nginx"},
+				AllowedServices: []string{"nginx.service"},
 			},
 		},
 	}
@@ -306,7 +306,7 @@ func TestJournalSinceAndPriorityNormalization(t *testing.T) {
 	})
 	res, err := r.Journal(context.Background(), JournalRequest{
 		Host:     "prod",
-		Unit:     "nginx.service",
+		Service:  "nginx.service",
 		Lines:    2,
 		Since:    "1 hour ago",
 		Priority: "WARN",

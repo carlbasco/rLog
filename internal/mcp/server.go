@@ -43,7 +43,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_hosts",
-		Description: "List configured allowlisted SSH hosts, allowed_paths (with {user} filled in for the default user), and allowed_units.",
+		Description: "List configured allowlisted SSH hosts, allowed_paths (with {user} filled in for the default user), and allowed_services.",
 		Annotations: readOnlyAnnotations("List Hosts"),
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
 		return jsonOK(r.Hosts()), nil, nil
@@ -111,7 +111,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read_journal",
-		Description: "Read journalctl output for an allowlisted systemd unit (capped at max_lines and max_bytes, keeping the newest end). Accepts error/warn priority aliases.",
+		Description: "Read journalctl output for an allowlisted systemd service (capped at max_lines and max_bytes, keeping the newest end). Accepts error/warn priority aliases.",
 		Annotations: readOnlyAnnotations("Read Journal"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.JournalRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Journal(ctx, in)
@@ -135,7 +135,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "service_status",
-		Description: "Read systemctl status (without pager or journal lines) for an allowlisted systemd unit.",
+		Description: "Read systemctl status (without pager or journal lines) for an allowlisted systemd service.",
 		Annotations: readOnlyAnnotations("Service Status"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.ServiceStatusRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.ServiceStatus(ctx, in)

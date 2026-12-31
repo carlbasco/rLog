@@ -78,8 +78,8 @@ type addOpts struct {
 	user           string
 	paths          []string
 	pathsSet       bool
-	units          []string
-	unitsSet       bool
+	services       []string
+	servicesSet    bool
 	auth           string
 	authSet        bool
 	keyPath        string
@@ -164,7 +164,7 @@ func run() int {
 			ao.user = opts.user
 			ao.portSet = cmd.Flags().Changed("port")
 			ao.pathsSet = cmd.Flags().Changed("path")
-			ao.unitsSet = cmd.Flags().Changed("unit")
+			ao.servicesSet = cmd.Flags().Changed("service")
 			ao.authSet = cmd.Flags().Changed("auth")
 			ao.fingerprintSet = cmd.Flags().Changed("fingerprint")
 			for _, p := range ao.paths {
@@ -179,7 +179,7 @@ func run() int {
 	addCmd.Flags().StringVar(&ao.host, "host", "", "Server hostname or IP address")
 	addCmd.Flags().IntVar(&ao.port, "port", config.DefaultPort, "SSH port")
 	addCmd.Flags().StringArrayVar(&ao.paths, "path", nil, "Allowed remote log directory (repeatable; replaces existing list on update)")
-	addCmd.Flags().StringArrayVar(&ao.units, "unit", nil, "Allowed systemd unit name (repeatable; replaces existing list on update)")
+	addCmd.Flags().StringArrayVar(&ao.services, "service", nil, "Allowed systemd service name (repeatable; replaces existing list on update)")
 	addCmd.Flags().StringVar(&ao.auth, "auth", "vault", "Authentication method: vault (default) or ssh")
 	addCmd.Flags().StringVar(&ao.keyPath, "key", "", "Path to an existing OpenSSH private key file")
 	addCmd.Flags().StringVar(&ao.fingerprint, "fingerprint", "", "Expected server SSH host key fingerprint (SHA256:...)")
@@ -222,7 +222,7 @@ func run() int {
 
 	root.AddCommand(&cobra.Command{
 		Use:   "hosts",
-		Short: "List configured allowlisted hosts, users, paths, and systemd units",
+		Short: "List configured allowlisted hosts, users, paths, and systemd services",
 		Args:  wrapArgs(cobra.NoArgs),
 		RunE: func(_ *cobra.Command, _ []string) error {
 			r, err := loadReader("cli")
@@ -246,8 +246,8 @@ func run() int {
 					fmt.Printf("  users: %s\n", strings.Join(h.AllowedUsers, ", "))
 				}
 				fmt.Printf("  paths: %s\n", strings.Join(h.AllowedPaths, ", "))
-				if len(h.AllowedUnits) > 0 {
-					fmt.Printf("  units: %s\n", strings.Join(h.AllowedUnits, ", "))
+				if len(h.AllowedServices) > 0 {
+					fmt.Printf("  services: %s\n", strings.Join(h.AllowedServices, ", "))
 				}
 				if h.Note != "" {
 					fmt.Printf("  note:  %s\n", h.Note)
@@ -428,8 +428,8 @@ func run() int {
 	var journalLines int
 	var journalSince, journalPriority string
 	journalCmd := &cobra.Command{
-		Use:   "journal <host> <unit>",
-		Short: "Read journalctl output for an allowlisted systemd unit",
+		Use:   "journal <host> <service>",
+		Short: "Read journalctl output for an allowlisted systemd service",
 		Args:  wrapArgs(cobra.ExactArgs(2)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			r, err := loadReader("cli")
@@ -439,7 +439,7 @@ func run() int {
 			res, err := r.Journal(cmd.Context(), reader.JournalRequest{
 				Host:     args[0],
 				User:     opts.user,
-				Unit:     args[1],
+				Service:  args[1],
 				Lines:    journalLines,
 				Since:    journalSince,
 				Priority: journalPriority,
@@ -476,8 +476,8 @@ func run() int {
 	})
 
 	root.AddCommand(&cobra.Command{
-		Use:   "service <host> <unit>",
-		Short: "Read systemctl status for an allowlisted systemd unit",
+		Use:   "service <host> <service>",
+		Short: "Read systemctl status for an allowlisted systemd service",
 		Args:  wrapArgs(cobra.ExactArgs(2)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			r, err := loadReader("cli")
@@ -485,9 +485,9 @@ func run() int {
 				return err
 			}
 			res, err := r.ServiceStatus(cmd.Context(), reader.ServiceStatusRequest{
-				Host: args[0],
-				User: opts.user,
-				Unit: args[1],
+				Host:    args[0],
+				User:    opts.user,
+				Service: args[1],
 			})
 			if err != nil {
 				return err
@@ -674,7 +674,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 	authMode := determineAddAuthMode(opts, hasPrev, prevResolved)
 	if authMode == "system_ssh" {
 		if opts.host != "" || opts.portSet || opts.authSet || opts.keyPath != "" || opts.fingerprintSet || (opts.user != "" && opts.user != prevResolved.User) {
-			return &config.ConfigError{Msg: fmt.Sprintf("host %q uses use_system_ssh; only --path and --unit may be updated via \"rlog add\"", alias)}
+			return &config.ConfigError{Msg: fmt.Sprintf("host %q uses use_system_ssh; only --path and --service may be updated via \"rlog add\"", alias)}
 		}
 		return runUpdateSystemSSH(ctx, cfgPath, alias, prevRaw, prevResolved, opts, timeouts, ioh)
 	}
@@ -796,25 +796,25 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 		}
 	}
 
-	units := cleanList(opts.units)
-	if !opts.unitsSet {
+	services := cleanList(opts.services)
+	if !opts.servicesSet {
 		if hasPrev {
-			units = prevResolved.AllowedUnits
+			services = prevResolved.AllowedServices
 		} else if opts.name == "" && opts.host == "" {
-			unitsRaw, uErr := promptLine(ioh, "Allowed systemd units (comma-separated, optional)", "")
-			if uErr != nil {
-				return uErr
+			servicesRaw, sErr := promptLine(ioh, "Allowed services (comma-separated, optional)", "")
+			if sErr != nil {
+				return sErr
 			}
-			units = splitCSV(unitsRaw)
+			services = splitCSV(servicesRaw)
 		}
 	}
 
-	if hasPrev && (opts.pathsSet || opts.unitsSet) {
+	if hasPrev && (opts.pathsSet || opts.servicesSet) {
 		if opts.pathsSet {
 			_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_paths (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedPaths, ", "), strings.Join(rawPaths, ", "))
 		}
-		if opts.unitsSet {
-			_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_units (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedUnits, ", "), strings.Join(units, ", "))
+		if opts.servicesSet {
+			_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_services (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedServices, ", "), strings.Join(services, ", "))
 		}
 	}
 
@@ -839,7 +839,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 		return a == "y" || a == "yes", nil
 	}
 
-	pathOrUnitOnly := hasPrev && (opts.pathsSet || opts.unitsSet) && !opts.authSet && opts.keyPath == "" && opts.host == "" && !opts.portSet && opts.user == ""
+	pathOrServiceOnly := hasPrev && (opts.pathsSet || opts.servicesSet) && !opts.authSet && opts.keyPath == "" && opts.host == "" && !opts.portSet && opts.user == ""
 	authChanged := opts.authSet || opts.keyPath != ""
 
 	var (
@@ -873,7 +873,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 			return inspErr
 		}
 		if needsPass {
-			if pathOrUnitOnly {
+			if pathOrServiceOnly {
 				if saved, gErr := vault.GetKindCtx(ctx, store, alias, user, vault.KindPassphrase); gErr == nil && saved != "" {
 					if signer, pErr := setup.ParseKeyBytes(keyBytes, saved); pErr == nil {
 						_, _ = fmt.Fprintln(ioh.out, "Verifying saved SSH key login...")
@@ -924,7 +924,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 		}
 
 	case "ssh", "vault":
-		if pathOrUnitOnly && authMode == "ssh" && prevResolved.UseVaultKey {
+		if pathOrServiceOnly && authMode == "ssh" && prevResolved.UseVaultKey {
 			if savedPEM, gErr := vault.GetKindCtx(ctx, store, alias, user, vault.KindSSHKey); gErr == nil && savedPEM != "" {
 				if signer, _, pErr := setup.PublicKeyBlobFromPEM([]byte(savedPEM)); pErr == nil {
 					_, _ = fmt.Fprintln(ioh.out, "Verifying saved vault SSH key login...")
@@ -937,7 +937,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 				}
 			}
 		}
-		if setupClient == nil && pathOrUnitOnly && authMode == "vault" && prevResolved.UseKeyring {
+		if setupClient == nil && pathOrServiceOnly && authMode == "vault" && prevResolved.UseKeyring {
 			if savedPW, gErr := vault.GetKindCtx(ctx, store, alias, user, vault.KindPassword); gErr == nil && savedPW != "" {
 				_, _ = fmt.Fprintln(ioh.out, "Verifying saved password login...")
 				setupClient, err = setup.DialPassword(ctx, hostname, port, user, savedPW, knownHostsPath, opts.fingerprint, confirmHostKey, timeouts)
@@ -981,7 +981,7 @@ func runAddServer(ctx context.Context, explicitCfgPath string, opts addOpts, sto
 		return err
 	}
 
-	patch := buildHostPatch(hasPrev, authChanged, authMode, hostname, port, user, knownHostsPath, finalPaths, opts.pathsSet, units, opts.unitsSet, savedKeyPath, prevRaw, prevResolved)
+	patch := buildHostPatch(hasPrev, authChanged, authMode, hostname, port, user, knownHostsPath, finalPaths, opts.pathsSet, services, opts.servicesSet, savedKeyPath, prevRaw, prevResolved)
 	if err = config.ValidatePatchHost(cfgPath, alias, patch); err != nil {
 		return err
 	}
@@ -1161,10 +1161,10 @@ func runUpdateSystemSSH(ctx context.Context, cfgPath, alias string, prevRaw, pre
 		}
 		_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_paths (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedPaths, ", "), strings.Join(rawPaths, ", "))
 	}
-	units := prevResolved.AllowedUnits
-	if opts.unitsSet {
-		units = cleanList(opts.units)
-		_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_units (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedUnits, ", "), strings.Join(units, ", "))
+	services := prevResolved.AllowedServices
+	if opts.servicesSet {
+		services = cleanList(opts.services)
+		_, _ = fmt.Fprintf(ioh.out, "Replacing allowed_services (old: %s -> new: %s)\n", strings.Join(prevResolved.AllowedServices, ", "), strings.Join(services, ", "))
 	}
 
 	runner := &sshclient.SysSSHRunner{ConnectTimeout: timeouts.Connect}
@@ -1193,8 +1193,8 @@ func runUpdateSystemSSH(ctx context.Context, cfgPath, alias string, prevRaw, pre
 		}
 		patch.AllowedPaths = &finalPaths
 	}
-	if opts.unitsSet {
-		patch.AllowedUnits = &units
+	if opts.servicesSet {
+		patch.AllowedServices = &services
 	}
 	if err := config.PatchHost(cfgPath, alias, patch); err != nil {
 		return err
@@ -1267,8 +1267,8 @@ func buildHostPatch(
 	knownHostsPath string,
 	finalPaths []string,
 	pathsSet bool,
-	units []string,
-	unitsSet bool,
+	services []string,
+	servicesSet bool,
 	keyPath string,
 	prevRaw config.HostConfig,
 	prevResolved config.HostConfig,
@@ -1286,8 +1286,8 @@ func buildHostPatch(
 	if !hasPrev || user != prevResolved.User {
 		patch.User = &user
 	}
-	if !hasPrev || unitsSet {
-		patch.AllowedUnits = &units
+	if (!hasPrev && len(services) > 0) || servicesSet {
+		patch.AllowedServices = &services
 	}
 	if !hasPrev && knownHostsPath != "" {
 		kh := "~/.ssh/known_hosts"
