@@ -101,19 +101,19 @@ func ValidateResolvedPath(hostCfg config.HostConfig, resolved string) (string, e
 	return cleaned, nil
 }
 
-func ValidateUnit(hostCfg config.HostConfig, unit string) (string, error) {
-	if strings.TrimSpace(unit) == "" {
-		return "", &PolicyError{Msg: "unit cannot be empty"}
+func ValidateService(hostCfg config.HostConfig, service string) (string, error) {
+	if strings.TrimSpace(service) == "" {
+		return "", &PolicyError{Msg: "service cannot be empty"}
 	}
-	if err := rejectControlChars(unit, "unit"); err != nil {
+	if err := rejectControlChars(service, "service"); err != nil {
 		return "", err
 	}
-	for _, allowed := range hostCfg.AllowedUnits {
-		if unit == allowed {
-			return unit, nil
+	for _, allowed := range hostCfg.AllowedServices {
+		if service == allowed {
+			return service, nil
 		}
 	}
-	return "", &PolicyError{Msg: fmt.Sprintf("unit %q is not in allowed_units", unit)}
+	return "", &PolicyError{Msg: fmt.Sprintf("service %q is not in allowed_services", service)}
 }
 
 func ValidateUser(hostCfg config.HostConfig, requested string) (string, error) {

@@ -137,7 +137,7 @@ func TestAddSystemSSHRejectsHostOrAuthFlags(t *testing.T) {
 	store.AvailableErr = os.ErrNotExist // must not fail when editing use_system_ssh
 	ioh, _, _ := testIO("y\n")
 	err := runAddServer(context.Background(), cfgPath, addOpts{name: "staging", host: "10.0.0.1"}, store, ioh)
-	if err == nil || !strings.Contains(err.Error(), "only --path and --unit") {
+	if err == nil || !strings.Contains(err.Error(), "only --path and --service") {
 		t.Fatalf("expected restriction error for use_system_ssh host, got %v", err)
 	}
 }
@@ -178,13 +178,29 @@ func TestDiagnoseSSHLoginErrWrongPasswordNot2FA(t *testing.T) {
 
 func TestBuildHostPatchDoesNotOverwriteAllowedPathsWhenUnset(t *testing.T) {
 	prev := config.HostConfig{Hostname: "10.0.0.1", Port: 22, User: "u", AllowedPaths: []string{"/var/box/logs"}}
-	units := []string{"nginx.service"}
-	patch := buildHostPatch(true, false, "vault", "10.0.0.1", 22, "u", "~/.ssh/known_hosts", prev.AllowedPaths, false, units, true, "", config.HostConfig{Profile: "shared"}, prev)
+	services := []string{"nginx.service"}
+	patch := buildHostPatch(true, false, "vault", "10.0.0.1", 22, "u", "~/.ssh/known_hosts", prev.AllowedPaths, false, services, true, "", config.HostConfig{Profile: "shared"}, prev)
 	if patch.AllowedPaths != nil {
 		t.Fatalf("expected AllowedPaths nil when --path not passed, got %+v", *patch.AllowedPaths)
 	}
-	if patch.AllowedUnits == nil || len(*patch.AllowedUnits) != 1 || (*patch.AllowedUnits)[0] != "nginx.service" {
-		t.Fatalf("expected AllowedUnits set, got %+v", patch.AllowedUnits)
+	if patch.AllowedServices == nil || len(*patch.AllowedServices) != 1 || (*patch.AllowedServices)[0] != "nginx.service" {
+		t.Fatalf("expected AllowedServices set, got %+v", patch.AllowedServices)
+	}
+}
+
+func TestBuildHostPatchAllowedServicesLifecycle(t *testing.T) {
+	paths := []string{"/var/log"}
+	newEmpty := buildHostPatch(false, true, "vault", "10.0.0.1", 22, "u", "~/.ssh/known_hosts", paths, true, nil, false, "", config.HostConfig{}, config.HostConfig{})
+	if newEmpty.AllowedServices != nil {
+		t.Fatalf("expected AllowedServices omitted on new host with no services, got %+v", *newEmpty.AllowedServices)
+	}
+	newWithServices := buildHostPatch(false, true, "vault", "10.0.0.1", 22, "u", "~/.ssh/known_hosts", paths, true, []string{"nginx.service"}, false, "", config.HostConfig{}, config.HostConfig{})
+	if newWithServices.AllowedServices == nil || len(*newWithServices.AllowedServices) != 1 || (*newWithServices.AllowedServices)[0] != "nginx.service" {
+		t.Fatalf("expected AllowedServices set on new host with services, got %+v", newWithServices.AllowedServices)
+	}
+	cleared := buildHostPatch(true, false, "vault", "10.0.0.1", 22, "u", "~/.ssh/known_hosts", paths, false, []string{}, true, "", config.HostConfig{Profile: "shared"}, config.HostConfig{Hostname: "10.0.0.1", Port: 22, User: "u", AllowedPaths: paths, AllowedServices: []string{"nginx.service"}})
+	if cleared.AllowedServices == nil || len(*cleared.AllowedServices) != 0 {
+		t.Fatalf("expected AllowedServices set to empty slice on explicit clear, got %+v", cleared.AllowedServices)
 	}
 }
 

@@ -71,33 +71,33 @@ var (
 		"allowed_paths":   true,
 	}
 	allowedProfileKeys = map[string]bool{
-		"hostname":      true,
-		"port":          true,
-		"user":          true,
-		"allowed_users": true,
-		"key_path":      true,
-		"use_agent":     true,
-		"use_keyring":   true,
-		"use_vault_key": true,
-		"known_hosts":   true,
-		"allowed_paths": true,
-		"allowed_units": true,
+		"hostname":         true,
+		"port":             true,
+		"user":             true,
+		"allowed_users":    true,
+		"key_path":         true,
+		"use_agent":        true,
+		"use_keyring":      true,
+		"use_vault_key":    true,
+		"known_hosts":      true,
+		"allowed_paths":    true,
+		"allowed_services": true,
 	}
 	allowedHostKeys = map[string]bool{
-		"profile":        true,
-		"hostname":       true,
-		"port":           true,
-		"user":           true,
-		"allowed_users":  true,
-		"key_path":       true,
-		"use_agent":      true,
-		"use_keyring":    true,
-		"use_vault_key":  true,
-		"known_hosts":    true,
-		"use_system_ssh": true,
-		"ssh_alias":      true,
-		"allowed_paths":  true,
-		"allowed_units":  true,
+		"profile":          true,
+		"hostname":         true,
+		"port":             true,
+		"user":             true,
+		"allowed_users":    true,
+		"key_path":         true,
+		"use_agent":        true,
+		"use_keyring":      true,
+		"use_vault_key":    true,
+		"known_hosts":      true,
+		"use_system_ssh":   true,
+		"ssh_alias":        true,
+		"allowed_paths":    true,
+		"allowed_services": true,
 	}
 )
 
@@ -168,58 +168,58 @@ func (d Defaults) RedactEnabled() bool {
 }
 
 type ProfileConfig struct {
-	Hostname     string   `yaml:"hostname,omitempty"`
-	Port         int      `yaml:"port,omitempty"`
-	User         string   `yaml:"user,omitempty"`
-	AllowedUsers []string `yaml:"allowed_users,omitempty"`
-	KeyPath      string   `yaml:"key_path,omitempty"`
-	UseAgent     *bool    `yaml:"use_agent,omitempty"`
-	UseKeyring   *bool    `yaml:"use_keyring,omitempty"`
-	UseVaultKey  *bool    `yaml:"use_vault_key,omitempty"`
-	KnownHosts   string   `yaml:"known_hosts,omitempty"`
-	AllowedPaths []string `yaml:"allowed_paths,omitempty"`
-	AllowedUnits []string `yaml:"allowed_units,omitempty"`
+	Hostname        string   `yaml:"hostname,omitempty"`
+	Port            int      `yaml:"port,omitempty"`
+	User            string   `yaml:"user,omitempty"`
+	AllowedUsers    []string `yaml:"allowed_users,omitempty"`
+	KeyPath         string   `yaml:"key_path,omitempty"`
+	UseAgent        *bool    `yaml:"use_agent,omitempty"`
+	UseKeyring      *bool    `yaml:"use_keyring,omitempty"`
+	UseVaultKey     *bool    `yaml:"use_vault_key,omitempty"`
+	KnownHosts      string   `yaml:"known_hosts,omitempty"`
+	AllowedPaths    []string `yaml:"allowed_paths,omitempty"`
+	AllowedServices []string `yaml:"allowed_services,omitempty"`
 }
 
 type HostConfig struct {
-	Alias        string   `yaml:"-"`
-	DefaultUser  string   `yaml:"-"`
-	Profile      string   `yaml:"profile,omitempty"`
-	Hostname     string   `yaml:"hostname,omitempty"`
-	Port         int      `yaml:"port,omitempty"`
-	User         string   `yaml:"user,omitempty"`
-	AllowedUsers []string `yaml:"allowed_users,omitempty"`
-	KeyPath      string   `yaml:"key_path,omitempty"`
-	UseAgent     bool     `yaml:"use_agent,omitempty"`
-	UseKeyring   bool     `yaml:"use_keyring,omitempty"`
-	UseVaultKey  bool     `yaml:"use_vault_key,omitempty"`
-	KnownHosts   string   `yaml:"known_hosts,omitempty"`
-	UseSystemSSH bool     `yaml:"use_system_ssh,omitempty"`
-	SSHAlias     string   `yaml:"ssh_alias,omitempty"`
-	AllowedPaths []string `yaml:"allowed_paths,omitempty"`
-	AllowedUnits []string `yaml:"allowed_units,omitempty"`
+	Alias           string   `yaml:"-"`
+	DefaultUser     string   `yaml:"-"`
+	Profile         string   `yaml:"profile,omitempty"`
+	Hostname        string   `yaml:"hostname,omitempty"`
+	Port            int      `yaml:"port,omitempty"`
+	User            string   `yaml:"user,omitempty"`
+	AllowedUsers    []string `yaml:"allowed_users,omitempty"`
+	KeyPath         string   `yaml:"key_path,omitempty"`
+	UseAgent        bool     `yaml:"use_agent,omitempty"`
+	UseKeyring      bool     `yaml:"use_keyring,omitempty"`
+	UseVaultKey     bool     `yaml:"use_vault_key,omitempty"`
+	KnownHosts      string   `yaml:"known_hosts,omitempty"`
+	UseSystemSSH    bool     `yaml:"use_system_ssh,omitempty"`
+	SSHAlias        string   `yaml:"ssh_alias,omitempty"`
+	AllowedPaths    []string `yaml:"allowed_paths,omitempty"`
+	AllowedServices []string `yaml:"allowed_services,omitempty"`
 
-	useAgentSet     bool
-	useKeyringSet   bool
-	useVaultKeySet  bool
-	keyPathSet      bool
-	allowedUnitsSet bool
+	useAgentSet        bool
+	useKeyringSet      bool
+	useVaultKeySet     bool
+	keyPathSet         bool
+	allowedServicesSet bool
 }
 
 type HostPatch struct {
-	Hostname     *string
-	Port         *int
-	User         *string
-	AllowedUsers *[]string
-	KeyPath      *string
-	UseAgent     *bool
-	UseKeyring   *bool
-	UseVaultKey  *bool
-	KnownHosts   *string
-	UseSystemSSH *bool
-	SSHAlias     *string
-	AllowedPaths *[]string
-	AllowedUnits *[]string
+	Hostname        *string
+	Port            *int
+	User            *string
+	AllowedUsers    *[]string
+	KeyPath         *string
+	UseAgent        *bool
+	UseKeyring      *bool
+	UseVaultKey     *bool
+	KnownHosts      *string
+	UseSystemSSH    *bool
+	SSHAlias        *string
+	AllowedPaths    *[]string
+	AllowedServices *[]string
 }
 
 // ResolvePath lookup order:
@@ -323,7 +323,7 @@ func Parse(data []byte) (*Config, error) {
 		h.useKeyringSet = nodeHasKey(&node, "use_keyring")
 		h.useVaultKeySet = nodeHasKey(&node, "use_vault_key")
 		h.keyPathSet = nodeHasKey(&node, "key_path")
-		h.allowedUnitsSet = nodeHasKey(&node, "allowed_units")
+		h.allowedServicesSet = nodeHasKey(&node, "allowed_services")
 		cfg.Hosts[name] = h
 	}
 
@@ -524,8 +524,8 @@ func (c *Config) applyProfiles() error {
 		if len(h.AllowedPaths) == 0 && len(prof.AllowedPaths) > 0 {
 			h.AllowedPaths = append([]string(nil), prof.AllowedPaths...)
 		}
-		if !h.allowedUnitsSet && len(h.AllowedUnits) == 0 && len(prof.AllowedUnits) > 0 {
-			h.AllowedUnits = append([]string(nil), prof.AllowedUnits...)
+		if !h.allowedServicesSet && len(h.AllowedServices) == 0 && len(prof.AllowedServices) > 0 {
+			h.AllowedServices = append([]string(nil), prof.AllowedServices...)
 		}
 		c.Hosts[name] = h
 	}
@@ -633,15 +633,15 @@ func ValidateHostEntry(name string, h HostConfig) error {
 			return err
 		}
 	}
-	for _, u := range h.AllowedUnits {
-		if strings.TrimSpace(u) == "" {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has empty allowed_units entry", name)}
+	for _, s := range h.AllowedServices {
+		if strings.TrimSpace(s) == "" {
+			return &ConfigError{Msg: fmt.Sprintf("host %q has empty allowed_services entry", name)}
 		}
-		if err := checkControlChars(u); err != nil {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_units entry with control character", name)}
+		if err := checkControlChars(s); err != nil {
+			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_services entry with control character", name)}
 		}
-		if strings.HasPrefix(u, "-") {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_units entry %q starting with '-'", name, u)}
+		if strings.HasPrefix(s, "-") {
+			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_services entry %q starting with '-'", name, s)}
 		}
 	}
 	for _, u := range h.AllowedUsers {
@@ -763,6 +763,7 @@ func LoadRawHost(cfgPath, alias string) (HostConfig, bool, error) {
 	h.useKeyringSet = nodeHasKey(node, "use_keyring")
 	h.useVaultKeySet = nodeHasKey(node, "use_vault_key")
 	h.keyPathSet = nodeHasKey(node, "key_path")
+	h.allowedServicesSet = nodeHasKey(node, "allowed_services")
 	return h, true, nil
 }
 
@@ -881,9 +882,9 @@ func applyHostPatch(hostNode *yaml.Node, patch HostPatch) {
 	if patch.AllowedPaths != nil {
 		setMapValue(hostNode, "allowed_paths", stringSeqNode(*patch.AllowedPaths))
 	}
-	if patch.AllowedUnits != nil {
-		// Keep an explicit empty sequence so clearing units does not restore a profile's allowlist.
-		setMapValue(hostNode, "allowed_units", stringSeqNode(*patch.AllowedUnits))
+	if patch.AllowedServices != nil {
+		// Keep an explicit empty sequence so clearing services does not restore a profile's allowlist.
+		setMapValue(hostNode, "allowed_services", stringSeqNode(*patch.AllowedServices))
 	}
 }
 

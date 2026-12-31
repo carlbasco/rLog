@@ -47,11 +47,11 @@ func newTestMCPReader(t *testing.T) *reader.Reader {
 		RedactPatterns: config.DefaultRedactPatterns,
 		Hosts: map[string]config.HostConfig{
 			"prod": {
-				Hostname:     "10.0.1.10",
-				Port:         22,
-				User:         "logreader",
-				AllowedPaths: []string{"/var/log/nginx"},
-				AllowedUnits: []string{"nginx.service"},
+				Hostname:        "10.0.1.10",
+				Port:            22,
+				User:            "logreader",
+				AllowedPaths:    []string{"/var/log/nginx"},
+				AllowedServices: []string{"nginx.service"},
 			},
 		},
 	}

@@ -51,12 +51,12 @@ func IsRemoteError(err error) bool {
 }
 
 type HostInfo struct {
-	Name         string   `json:"name"`
-	User         string   `json:"user,omitempty"`
-	AllowedUsers []string `json:"allowed_users,omitempty"`
-	AllowedPaths []string `json:"allowed_paths"`
-	AllowedUnits []string `json:"allowed_units,omitempty"`
-	Note         string   `json:"note,omitempty"`
+	Name            string   `json:"name"`
+	User            string   `json:"user,omitempty"`
+	AllowedUsers    []string `json:"allowed_users,omitempty"`
+	AllowedPaths    []string `json:"allowed_paths"`
+	AllowedServices []string `json:"allowed_services,omitempty"`
+	Note            string   `json:"note,omitempty"`
 }
 
 type ReadResult struct {
@@ -116,7 +116,7 @@ type GrepRequest struct {
 type JournalRequest struct {
 	Host     string `json:"host" jsonschema:"Configured host alias"`
 	User     string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
-	Unit     string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
+	Service  string `json:"service" jsonschema:"Allowlisted systemd service name"`
 	Lines    int    `json:"lines,omitempty" jsonschema:"Number of journal entries (default 100)"`
 	Since    string `json:"since,omitempty" jsonschema:"Optional journalctl --since expression"`
 	Priority string `json:"priority,omitempty" jsonschema:"Optional priority level (emerg..debug, error/warn accepted, or 0..7)"`
@@ -128,9 +128,9 @@ type StatusRequest struct {
 }
 
 type ServiceStatusRequest struct {
-	Host string `json:"host" jsonschema:"Configured host alias"`
-	User string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
-	Unit string `json:"unit" jsonschema:"Allowlisted systemd unit name"`
+	Host    string `json:"host" jsonschema:"Configured host alias"`
+	User    string `json:"user,omitempty" jsonschema:"Optional allowlisted SSH user override"`
+	Service string `json:"service" jsonschema:"Allowlisted systemd service name"`
 }
 
 type Reader struct {
@@ -178,12 +178,12 @@ func (r *Reader) Hosts() []HostInfo {
 			}
 		}
 		out = append(out, HostInfo{
-			Name:         name,
-			User:         h.User,
-			AllowedUsers: append([]string(nil), h.AllowedUsers...),
-			AllowedPaths: paths,
-			AllowedUnits: append([]string(nil), h.AllowedUnits...),
-			Note:         note,
+			Name:            name,
+			User:            h.User,
+			AllowedUsers:    append([]string(nil), h.AllowedUsers...),
+			AllowedPaths:    paths,
+			AllowedServices: append([]string(nil), h.AllowedServices...),
+			Note:            note,
 		})
 	}
 	return out
@@ -1215,21 +1215,21 @@ func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, e
 	start := time.Now()
 	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
-		r.recordAudit(req.Host, req.User, "journal", req.Unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, req.User, "journal", req.Service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
-	unit, err := policy.ValidateUnit(hostCfg, req.Unit)
+	service, err := policy.ValidateService(hostCfg, req.Service)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", req.Unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", req.Service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	if err = policy.ValidateSince(req.Since); err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	normPrio, err := policy.NormalizePriority(req.Priority)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	var notes []string
@@ -1240,7 +1240,7 @@ func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, e
 		notes = append(notes, fmt.Sprintf("requested %d lines; reduced to max_lines (%d)", req.Lines, r.Cfg.Defaults.MaxLines))
 	}
 
-	args := []string{"journalctl", "--no-pager", "-u", policy.ShellQuote(unit)}
+	args := []string{"journalctl", "--no-pager", "-u", policy.ShellQuote(service)}
 	maxBytes := r.Cfg.Defaults.MaxBytes
 	var pipeTail string
 	if req.Since != "" {
@@ -1260,24 +1260,24 @@ func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, e
 
 	sess, err := r.openSession(ctx, hostCfg)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	defer func() { _ = sess.Close() }()
 
 	wrapped, err := r.wrapCommand(ctx, cmd, pipeTail)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	runRes, err := sess.Run(ctx, wrapped, maxBytes+runByteOverhead)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	content, byteCut, exitCode, cleanStderr, cmdErr := r.interpretWrappedResult(ctx, "journal", runRes, maxBytes, true, nil, &notes)
 	if cmdErr != nil {
-		r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", 0, false, cmdErr, start)
+		r.recordAudit(req.Host, hostCfg.User, "journal", service, "", 0, false, cmdErr, start)
 		return ReadResult{}, cmdErr
 	}
 	if byteCut {
@@ -1297,8 +1297,8 @@ func (r *Reader) Journal(ctx context.Context, req JournalRequest) (ReadResult, e
 			notes = append(notes, fmt.Sprintf("more than %d journal entries matched; kept the newest %d", lines, lines))
 		}
 	}
-	res := r.finalize(req.Host, unit, content, truncated, notes)
-	r.recordAudit(req.Host, hostCfg.User, "journal", unit, "", res.Bytes, res.Truncated, nil, start)
+	res := r.finalize(req.Host, service, content, truncated, notes)
+	r.recordAudit(req.Host, hostCfg.User, "journal", service, "", res.Bytes, res.Truncated, nil, start)
 	return res, nil
 }
 
@@ -1395,12 +1395,12 @@ func (r *Reader) ServiceStatus(ctx context.Context, req ServiceStatusRequest) (R
 	start := time.Now()
 	hostCfg, err := r.resolveHost(req.Host, req.User)
 	if err != nil {
-		r.recordAudit(req.Host, req.User, "service", req.Unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, req.User, "service", req.Service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
-	unit, err := policy.ValidateUnit(hostCfg, req.Unit)
+	service, err := policy.ValidateService(hostCfg, req.Service)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "service", req.Unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "service", req.Service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 
@@ -1409,16 +1409,16 @@ func (r *Reader) ServiceStatus(ctx context.Context, req ServiceStatusRequest) (R
 
 	sess, err := r.openSession(ctx, hostCfg)
 	if err != nil {
-		r.recordAudit(req.Host, hostCfg.User, "service", unit, "", 0, false, err, start)
+		r.recordAudit(req.Host, hostCfg.User, "service", service, "", 0, false, err, start)
 		return ReadResult{}, err
 	}
 	defer func() { _ = sess.Close() }()
 
 	maxBytes := r.Cfg.Defaults.MaxBytes
-	cmd := fmt.Sprintf("systemctl status --no-pager --lines=0 -- %s", policy.ShellQuote(unit))
+	cmd := fmt.Sprintf("systemctl status --no-pager --lines=0 -- %s", policy.ShellQuote(service))
 	pipeTail := fmt.Sprintf("head -c %d", maxBytes+1)
 	// systemctl returns 3 for inactive/dead and 4 for unit not found; both produce readable output.
-	return r.runWrapped(ctx, sess, req.Host, hostCfg.User, "service", unit, "", cmd, pipeTail, false, func(code int, byteCut bool) bool {
+	return r.runWrapped(ctx, sess, req.Host, hostCfg.User, "service", service, "", cmd, pipeTail, false, func(code int, byteCut bool) bool {
 		return code == 3 || code == 4 || (code == 141 && byteCut)
 	}, false, nil, start)
 }

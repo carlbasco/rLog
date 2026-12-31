@@ -18,7 +18,7 @@ hosts:
     key_path: ~/.ssh/id_ed25519
     allowed_paths:
       - /var/log/nginx
-    allowed_units:
+    allowed_services:
       - nginx.service
   staging:
     use_system_ssh: true
@@ -264,7 +264,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{"invalid port", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    port: 70000\n    allowed_paths: [/var/log]\n"},
 		{"root allowed_paths", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/]\n"},
 		{"dotdot allowed_paths", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log/../etc]\n"},
-		{"unit leading dash", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n    allowed_units: [-f]\n"},
+		{"service leading dash", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n    allowed_services: [-f]\n"},
 		{"ssh_alias leading dash", "hosts:\n  h1:\n    use_system_ssh: true\n    ssh_alias: -oProxyCommand=id\n    allowed_paths: [/var/log]\n"},
 		{"negative cmd_timeout", "defaults:\n  cmd_timeout: -1s\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
 		{"unknown profile", "hosts:\n  h1:\n    profile: missing\n    hostname: 1.2.3.4\n"},
@@ -327,13 +327,13 @@ func TestUpsertHostAndRemoveHost(t *testing.T) {
 	}
 }
 
-func TestAllowedUnitsExplicitEmptyOverridesProfile(t *testing.T) {
+func TestAllowedServicesExplicitEmptyOverridesProfile(t *testing.T) {
 	const base = `profiles:
   shared:
     hostname: server.example.test
     user: logreader
     allowed_paths: [/var/log/app]
-    allowed_units: [nginx.service]
+    allowed_services: [nginx.service]
 hosts:
   prod:
     profile: shared
@@ -344,9 +344,9 @@ hosts:
 		want  string
 	}{
 		{name: "omitted inherits", want: "nginx.service"},
-		{name: "explicit empty denies", field: "    allowed_units: []\n"},
-		{name: "explicit list overrides", field: "    allowed_units: [billing.service]\n", want: "billing.service"},
-		{name: "merged empty denies", field: "    <<: {allowed_units: []}\n"},
+		{name: "explicit empty denies", field: "    allowed_services: []\n"},
+		{name: "explicit list overrides", field: "    allowed_services: [billing.service]\n", want: "billing.service"},
+		{name: "merged empty denies", field: "    <<: {allowed_services: []}\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -354,32 +354,32 @@ hosts:
 			if err != nil {
 				t.Fatalf("Parse: %v", err)
 			}
-			units := cfg.Hosts["prod"].AllowedUnits
+			services := cfg.Hosts["prod"].AllowedServices
 			if tc.want == "" {
-				if len(units) != 0 {
-					t.Fatalf("explicit empty allowlist inherited service access: %v", units)
+				if len(services) != 0 {
+					t.Fatalf("explicit empty allowlist inherited service access: %v", services)
 				}
-			} else if len(units) != 1 || units[0] != tc.want {
-				t.Fatalf("allowed units = %v, want [%s]", units, tc.want)
+			} else if len(services) != 1 || services[0] != tc.want {
+				t.Fatalf("allowed services = %v, want [%s]", services, tc.want)
 			}
 		})
 	}
 
 	t.Run("patch clear survives reload", func(t *testing.T) {
 		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(cfgPath, []byte(base+"    allowed_units: [billing.service]\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte(base+"    allowed_services: [billing.service]\n"), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 		empty := []string{}
-		if err := PatchHost(cfgPath, "prod", HostPatch{AllowedUnits: &empty}); err != nil {
+		if err := PatchHost(cfgPath, "prod", HostPatch{AllowedServices: &empty}); err != nil {
 			t.Fatalf("PatchHost: %v", err)
 		}
 		cfg, err := Load(cfgPath)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if units := cfg.Hosts["prod"].AllowedUnits; len(units) != 0 {
-			t.Fatalf("cleared allowlist restored profile service access: %v", units)
+		if services := cfg.Hosts["prod"].AllowedServices; len(services) != 0 {
+			t.Fatalf("cleared allowlist restored profile service access: %v", services)
 		}
 		raw, exists, err := LoadRawHost(cfgPath, "prod")
 		if err != nil || !exists || raw.Profile != "shared" {
@@ -389,7 +389,7 @@ hosts:
 		if err != nil {
 			t.Fatalf("read config: %v", err)
 		}
-		if !strings.Contains(string(data), "allowed_units: []") {
+		if !strings.Contains(string(data), "allowed_services: []") {
 			t.Fatalf("clearing must persist an explicit empty sequence:\n%s", data)
 		}
 	})
