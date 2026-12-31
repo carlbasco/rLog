@@ -10,6 +10,11 @@ const (
 	prefixGroup = "prefix"
 )
 
+type PatternSource struct {
+	Pattern string
+	Source  string
+}
+
 type pattern struct {
 	re          *regexp.Regexp
 	prefixIndex int
@@ -23,11 +28,25 @@ func New(enabled bool, patterns []string) (*Redactor, error) {
 	if !enabled || len(patterns) == 0 {
 		return &Redactor{}, nil
 	}
-	compiled := make([]pattern, 0, len(patterns))
-	for _, p := range patterns {
-		re, err := regexp.Compile(p)
+	sources := make([]PatternSource, len(patterns))
+	for i, p := range patterns {
+		sources[i] = PatternSource{Pattern: p, Source: "redact_patterns"}
+	}
+	return NewWithSources(enabled, sources)
+}
+
+func NewWithSources(enabled bool, sources []PatternSource) (*Redactor, error) {
+	if !enabled || len(sources) == 0 {
+		return &Redactor{}, nil
+	}
+	compiled := make([]pattern, 0, len(sources))
+	for _, s := range sources {
+		re, err := regexp.Compile(s.Pattern)
 		if err != nil {
-			return nil, fmt.Errorf("invalid redact pattern %q: %w", p, err)
+			if s.Source != "" {
+				return nil, fmt.Errorf("invalid pattern in %s: %q: %w", s.Source, s.Pattern, err)
+			}
+			return nil, fmt.Errorf("invalid redact pattern %q: %w", s.Pattern, err)
 		}
 		compiled = append(compiled, pattern{
 			re:          re,

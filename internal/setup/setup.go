@@ -11,14 +11,16 @@ import (
 	"net"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 
+	"rlog/internal/config"
 	"rlog/internal/policy"
 	"rlog/internal/sshclient"
 )
@@ -28,7 +30,103 @@ const (
 	restrictedKeyOptions = "no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding"
 )
 
-type ConfirmHostKeyFunc func(hostname string, fingerprint string) (bool, error)
+type ConfirmHostKeyFunc = sshclient.ConfirmHostKeyFunc
+
+type ExecFunc func(ctx context.Context, cmd string) (stdout, stderr string, err error)
+
+type Timeouts struct {
+	Connect time.Duration
+	Cmd     time.Duration
+}
+
+func (t Timeouts) connect() time.Duration {
+	if t.Connect > 0 {
+		return t.Connect
+	}
+	return config.DefaultConnectTimeout
+}
+
+func (t Timeouts) cmd() time.Duration {
+	if t.Cmd > 0 {
+		return t.Cmd
+	}
+	return config.DefaultCmdTimeout
+}
+
+type Client struct {
+	sshClient  *ssh.Client
+	rawConn    net.Conn
+	closers    []net.Conn
+	cmdTimeout time.Duration
+	closeOnce  sync.Once
+}
+
+func (c *Client) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		if c.sshClient != nil {
+			err = c.sshClient.Close()
+		}
+		if c.rawConn != nil {
+			_ = c.rawConn.Close()
+		}
+		for _, cl := range c.closers {
+			_ = cl.Close()
+		}
+	})
+	return err
+}
+
+func (c *Client) Exec(ctx context.Context, cmd string) (stdout, stderr string, err error) {
+	cmdTimeout := c.cmdTimeout
+	if cmdTimeout <= 0 {
+		cmdTimeout = config.DefaultCmdTimeout
+	}
+	cmdCtx, cmdCancel := context.WithTimeout(ctx, cmdTimeout)
+	defer cmdCancel()
+
+	stopCancel := make(chan struct{})
+	var sessMu sync.Mutex
+	var activeSess *ssh.Session
+	go func() {
+		select {
+		case <-cmdCtx.Done():
+			if c.rawConn != nil {
+				_ = c.rawConn.SetDeadline(time.Now())
+				_ = c.rawConn.Close()
+			}
+			sessMu.Lock()
+			sess := activeSess
+			sessMu.Unlock()
+			if sess != nil {
+				_ = sess.Close()
+			}
+		case <-stopCancel:
+		}
+	}()
+	defer close(stopCancel)
+
+	sess, err := c.sshClient.NewSession()
+	if err != nil {
+		if cmdCtx.Err() != nil {
+			return "", "", fmt.Errorf("command timed out after %s (cmd_timeout in config.yaml): %w", cmdTimeout, cmdCtx.Err())
+		}
+		return "", "", err
+	}
+	sessMu.Lock()
+	activeSess = sess
+	sessMu.Unlock()
+	defer func() { _ = sess.Close() }()
+
+	var outBuf, errBuf bytes.Buffer
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+	runErr := sess.Run(cmd)
+	if cmdCtx.Err() != nil {
+		return outBuf.String(), errBuf.String(), fmt.Errorf("command timed out after %s (cmd_timeout in config.yaml): %w", cmdTimeout, cmdCtx.Err())
+	}
+	return outBuf.String(), errBuf.String(), runErr
+}
 
 type PathCheckResult struct {
 	Original            string
@@ -36,6 +134,7 @@ type PathCheckResult struct {
 	Resolved            string
 	HasPlaceholder      bool
 	PlaceholderMismatch bool
+	Symlinked           bool
 }
 
 func sanitizeLabelPart(s string) string {
@@ -122,8 +221,10 @@ func DialPassword(
 	knownHostsPath string,
 	expectedFP string,
 	confirmFn ConfirmHostKeyFunc,
-) (*ssh.Client, error) {
-	return dialSSH(ctx, hostname, port, user, sshclient.OneShotPasswordAuth(password), knownHostsPath, expectedFP, confirmFn, true)
+	timeouts Timeouts,
+) (*Client, error) {
+	methods, _ := sshclient.OneShotPasswordAuth(password)
+	return dialSSH(ctx, hostname, port, user, methods, nil, knownHostsPath, expectedFP, confirmFn, true, timeouts)
 }
 
 func DialKey(
@@ -135,42 +236,46 @@ func DialKey(
 	knownHostsPath string,
 	expectedFP string,
 	confirmFn ConfirmHostKeyFunc,
-) (*ssh.Client, error) {
-	return dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, expectedFP, confirmFn, true)
+	timeouts Timeouts,
+) (*Client, error) {
+	return dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil, knownHostsPath, expectedFP, confirmFn, true, timeouts)
 }
 
-func runRemoteCmd(ctx context.Context, client *ssh.Client, cmd string) (string, error) {
-	sess, err := client.NewSession()
+func DialAgent(
+	ctx context.Context,
+	hostname string,
+	port int,
+	user string,
+	knownHostsPath string,
+	expectedFP string,
+	confirmFn ConfirmHostKeyFunc,
+	timeouts Timeouts,
+) (*Client, error) {
+	conn, err := sshclient.DialAgent(timeouts.connect())
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("connect to ssh-agent: %w", err)
 	}
-	defer func() { _ = sess.Close() }()
-
-	cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cmdCancel()
-	stopCancel := make(chan struct{})
-	go func() {
-		select {
-		case <-cmdCtx.Done():
-			_ = sess.Close()
-		case <-stopCancel:
-		}
-	}()
-
-	out, runErr := sess.CombinedOutput(cmd)
-	close(stopCancel)
-	if cmdCtx.Err() != nil {
-		return "", cmdCtx.Err()
-	}
-	return string(out), runErr
+	ag := agent.NewClient(conn)
+	return dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeysCallback(ag.Signers)}, []net.Conn{conn}, knownHostsPath, expectedFP, confirmFn, true, timeouts)
 }
 
-func VerifyRemotePaths(ctx context.Context, client *ssh.Client, rawPaths []string, alias, user string) (string, []PathCheckResult, error) {
-	homeOut, err := runRemoteCmd(ctx, client, `printf '%s' "$HOME"`)
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimRight(lines[i], "\r")
+		if strings.TrimSpace(line) != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func VerifyRemotePaths(ctx context.Context, execFn ExecFunc, rawPaths []string, alias, user string) (string, []PathCheckResult, error) {
+	homeOut, _, err := execFn(ctx, `printf '%s\n' "$HOME"`)
 	if err != nil {
 		return "", nil, fmt.Errorf("query remote home directory: %w", err)
 	}
-	remoteHome := strings.TrimSpace(homeOut)
+	remoteHome := strings.TrimSpace(lastNonEmptyLine(homeOut))
 	if remoteHome != "" {
 		remoteHome = path.Clean(remoteHome)
 	}
@@ -186,28 +291,33 @@ func VerifyRemotePaths(ctx context.Context, client *ssh.Client, rawPaths []strin
 			expanded = strings.ReplaceAll(expanded, "{user}", user)
 		}
 		quoted := policy.ShellQuote(expanded)
-		out, runErr := runRemoteCmd(ctx, client, "realpath -e -- "+quoted)
+		out, errOut, runErr := execFn(ctx, "realpath -e -- "+quoted)
 		if runErr != nil {
-			msg := strings.TrimSpace(out)
+			msg := strings.TrimSpace(errOut)
+			if msg == "" {
+				msg = strings.TrimSpace(out)
+			}
 			if msg == "" {
 				msg = runErr.Error()
 			}
 			return "", nil, fmt.Errorf("path %q does not exist or cannot be accessed: %s", expanded, msg)
 		}
-		resolved := strings.TrimRight(out, "\r\n")
+		resolved := lastNonEmptyLine(out)
 		if resolved == "" || strings.ContainsAny(resolved, "\r\n") {
 			return "", nil, fmt.Errorf("path %q resolved to an unexpected value", expanded)
 		}
-		if _, err = runRemoteCmd(ctx, client, "test -r "+policy.ShellQuote(resolved)); err != nil {
+		if _, _, err = execFn(ctx, "test -r "+policy.ShellQuote(resolved)); err != nil {
 			return "", nil, fmt.Errorf("path %q is not readable by user %q", resolved, user)
 		}
-		mismatch := hasPlaceholder && path.Clean(expanded) != path.Clean(resolved)
+		cleanedExpanded := path.Clean(expanded)
+		cleanedResolved := path.Clean(resolved)
 		results = append(results, PathCheckResult{
 			Original:            raw,
-			Expanded:            path.Clean(expanded),
-			Resolved:            path.Clean(resolved),
+			Expanded:            cleanedExpanded,
+			Resolved:            cleanedResolved,
 			HasPlaceholder:      hasPlaceholder,
-			PlaceholderMismatch: mismatch,
+			PlaceholderMismatch: hasPlaceholder && cleanedExpanded != cleanedResolved,
+			Symlinked:           cleanedExpanded != cleanedResolved,
 		})
 	}
 	return remoteHome, results, nil
@@ -215,7 +325,7 @@ func VerifyRemotePaths(ctx context.Context, client *ssh.Client, rawPaths []strin
 
 func InstallVaultPublicKey(
 	ctx context.Context,
-	pwClient *ssh.Client,
+	pwClient *Client,
 	hostname string,
 	port int,
 	user string,
@@ -223,37 +333,41 @@ func InstallVaultPublicKey(
 	restrictedPubLine string,
 	keyBlob string,
 	knownHostsPath string,
-) error {
+	timeouts Timeouts,
+) (maybeInstalled bool, err error) {
 	quotedLine := policy.ShellQuote(restrictedPubLine)
 	quotedBlob := policy.ShellQuote(keyBlob)
 	installCmd := fmt.Sprintf(
 		"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qF -- %s ~/.ssh/authorized_keys || (([ -s ~/.ssh/authorized_keys ] && [ -n \"$(tail -c1 ~/.ssh/authorized_keys)\" ] && printf '\\n' >> ~/.ssh/authorized_keys || true) && printf '%%s\\n' %s >> ~/.ssh/authorized_keys))",
 		quotedBlob, quotedLine,
 	)
-	if out, runErr := runRemoteCmd(ctx, pwClient, installCmd); runErr != nil {
-		return fmt.Errorf("install public key: %w (%s)", runErr, strings.TrimSpace(out))
+	if out, errOut, runErr := pwClient.Exec(ctx, installCmd); runErr != nil {
+		msg := strings.TrimSpace(errOut)
+		if msg == "" {
+			msg = strings.TrimSpace(out)
+		}
+		dropped := errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) || strings.Contains(runErr.Error(), "closed") || strings.Contains(runErr.Error(), "EOF")
+		return dropped, fmt.Errorf("install public key: %w (%s)", runErr, msg)
 	}
 
-	verifyClient, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
-	if err != nil {
-		// Roll back the authorized_keys line using an uncanceled context so a
-		// handshake timeout does not prevent cleanup.
-		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_, rbErr := runRemoteCmd(rbCtx, pwClient, removeAuthorizedKeyCmd(keyBlob))
+	verifyClient, dialErr := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil, knownHostsPath, "", nil, false, timeouts)
+	if dialErr != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), timeouts.cmd())
+		_, _, rbErr := pwClient.Exec(rbCtx, removeAuthorizedKeyCmd(keyBlob))
 		rbCancel()
 		if rbErr != nil {
-			return fmt.Errorf("key-only verification failed (%w); rollback of authorized_keys ALSO FAILED (%w) — remove key manually: %s", err, rbErr, restrictedPubLine)
+			return true, fmt.Errorf("key-only verification failed (%w); rollback of authorized_keys ALSO FAILED (%w) — remove key manually: %s", dialErr, rbErr, restrictedPubLine)
 		}
-		return fmt.Errorf("key-only verification failed (rolled back server key): %w", err)
+		return false, fmt.Errorf("key-only verification failed (rolled back server key): %w", dialErr)
 	}
 	_ = verifyClient.Close()
-	return nil
+	return false, nil
 }
 
 func removeAuthorizedKeyCmd(keyBlob string) string {
 	quotedBlob := policy.ShellQuote(keyBlob)
 	return fmt.Sprintf(
-		`if [ -f ~/.ssh/authorized_keys ]; then tmp=$(mktemp ~/.ssh/.rlog_ak.XXXXXX) && chmod 600 "$tmp" && awk -v k=%s '{ m=0; for (i=1; i<NF; i++) { if ($i " " $(i+1) == k) { m=1; break } } if (!m) print }' ~/.ssh/authorized_keys > "$tmp" && mv "$tmp" ~/.ssh/authorized_keys || { rm -f "$tmp"; exit 1; }; fi`,
+		`if [ -e ~/.ssh/authorized_keys ]; then ak=$(realpath -e ~/.ssh/authorized_keys) && dir=$(dirname "$ak") && tmp=$(mktemp "$dir/.rlog_ak.XXXXXX") && chmod 600 "$tmp" && awk -v k=%s '{ m=0; for (i=1; i<NF; i++) { if ($i " " $(i+1) == k) { m=1; break } } if (!m) print }' "$ak" > "$tmp" && mv "$tmp" "$ak" || { rm -f "$tmp"; exit 1; }; fi`,
 		quotedBlob,
 	)
 }
@@ -270,29 +384,34 @@ func RemovePublicKey(
 	signer ssh.Signer,
 	keyBlob string,
 	knownHostsPath string,
-) error {
-	client, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
+	timeouts Timeouts,
+) (alreadyRejected bool, err error) {
+	client, err := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil, knownHostsPath, "", nil, false, timeouts)
 	if err != nil {
 		if isAuthRejection(err) {
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("cannot reach server to remove SSH key: %w", err)
+		return false, fmt.Errorf("cannot reach server to remove SSH key: %w", err)
 	}
-	out, runErr := runRemoteCmd(ctx, client, removeAuthorizedKeyCmd(keyBlob))
+	out, errOut, runErr := client.Exec(ctx, removeAuthorizedKeyCmd(keyBlob))
 	_ = client.Close()
 	if runErr != nil {
-		return fmt.Errorf("failed to remove key from authorized_keys: %w (%s)", runErr, strings.TrimSpace(out))
+		msg := strings.TrimSpace(errOut)
+		if msg == "" {
+			msg = strings.TrimSpace(out)
+		}
+		return false, fmt.Errorf("failed to remove key from authorized_keys: %w (%s)", runErr, msg)
 	}
 
-	verifyClient, verifyErr := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, knownHostsPath, "", nil, false)
+	verifyClient, verifyErr := dialSSH(ctx, hostname, port, user, []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil, knownHostsPath, "", nil, false, timeouts)
 	if verifyErr == nil {
 		_ = verifyClient.Close()
-		return errors.New("server still accepts the removed SSH key")
+		return false, errors.New("server still accepts the removed SSH key")
 	}
 	if !isAuthRejection(verifyErr) {
-		return fmt.Errorf("could not verify key removal: %w", verifyErr)
+		return false, fmt.Errorf("could not verify key removal: %w", verifyErr)
 	}
-	return nil
+	return false, nil
 }
 
 func dialSSH(
@@ -301,124 +420,140 @@ func dialSSH(
 	port int,
 	user string,
 	auth []ssh.AuthMethod,
+	closers []net.Conn,
 	knownHostsPath string,
 	expectedFP string,
 	confirmFn ConfirmHostKeyFunc,
 	tofu bool,
-) (*ssh.Client, error) {
+	timeouts Timeouts,
+) (*Client, error) {
+	closeClosers := func() {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	}
 	addr := net.JoinHostPort(hostname, strconv.Itoa(port))
-	timeout := 10 * time.Second
-	dialer := net.Dialer{Timeout: timeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	setDeadline := func() {
-		deadline := time.Now().Add(timeout)
-		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
-		}
-		_ = rawConn.SetDeadline(deadline)
-	}
+	connectTimeout := timeouts.connect()
+	cmdTimeout := timeouts.cmd()
 
-	var hostKeyCB ssh.HostKeyCallback
-	if tofu {
-		wrappedConfirm := confirmFn
-		if confirmFn != nil {
-			wrappedConfirm = func(h, fp string) (bool, error) {
-				_ = rawConn.SetDeadline(time.Time{})
-				ok, cErr := confirmFn(h, fp)
-				setDeadline()
-				return ok, cErr
-			}
-		}
-		hostKeyCB, err = trustOnFirstUseCallback(knownHostsPath, expectedFP, wrappedConfirm)
-	} else {
-		hostKeyCB, err = knownhosts.New(knownHostsPath)
-	}
-	if err != nil {
-		_ = rawConn.Close()
-		return nil, err
-	}
+	var excludeKeyType string
+	var algos []string
+	var firstFPMismatch error
 
-	setDeadline()
-	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, &ssh.ClientConfig{
-		User:            user,
-		Auth:            auth,
-		HostKeyCallback: hostKeyCB,
-		Timeout:         timeout,
-	})
-	if err != nil {
-		_ = rawConn.Close()
-		return nil, err
-	}
-	_ = rawConn.SetDeadline(time.Time{})
-	return ssh.NewClient(sshConn, chans, reqs), nil
-}
-
-func trustOnFirstUseCallback(knownHostsPath, expectedFP string, confirmFn ConfirmHostKeyFunc) (ssh.HostKeyCallback, error) {
-	var existingCB ssh.HostKeyCallback
-	if _, err := os.Stat(knownHostsPath); err == nil {
-		existingCB, err = knownhosts.New(knownHostsPath)
+	for attempt := 0; attempt < 8; attempt++ {
+		dialer := net.Dialer{Timeout: connectTimeout}
+		rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			return nil, fmt.Errorf("load known_hosts: %w", err)
+			closeClosers()
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("connection timed out after %s (connect_timeout in config.yaml): %w", connectTimeout, ctx.Err())
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, fmt.Errorf("connection timed out after %s (connect_timeout in config.yaml): %w", connectTimeout, err)
+			}
+			return nil, err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat known_hosts: %w", err)
-	}
+		setDeadline := func() {
+			deadline := time.Now().Add(connectTimeout)
+			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+				deadline = ctxDeadline
+			}
+			_ = rawConn.SetDeadline(deadline)
+		}
 
-	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		actualFP := ssh.FingerprintSHA256(key)
-		if existingCB != nil {
-			cbErr := existingCB(hostname, remote, key)
-			if cbErr == nil {
-				if expectedFP != "" && actualFP != expectedFP {
-					return fmt.Errorf("host key fingerprint mismatch: got %s, expected %s", actualFP, expectedFP)
+		probe, _ := sshclient.ProbeKnownHosts(knownHostsPath, addr, rawConn.RemoteAddr())
+		if attempt == 0 {
+			algos = sshclient.HostKeyAlgorithmsFromProbe(probe)
+		} else if excludeKeyType != "" {
+			algos = sshclient.ExcludeKeyTypeAlgos(algos, excludeKeyType)
+		}
+		if len(algos) == 0 {
+			_ = rawConn.Close()
+			closeClosers()
+			if firstFPMismatch != nil {
+				return nil, firstFPMismatch
+			}
+			return nil, errors.New("server did not offer a host key matching --fingerprint")
+		}
+
+		var hostKeyCB ssh.HostKeyCallback
+		if tofu {
+			wrappedConfirm := confirmFn
+			if confirmFn != nil {
+				wrappedConfirm = func(h, fp string) (bool, error) {
+					_ = rawConn.SetDeadline(time.Time{})
+					ok, cErr := confirmFn(h, fp)
+					setDeadline()
+					return ok, cErr
 				}
-				return nil
 			}
-			var keyErr *knownhosts.KeyError
-			if errors.As(cbErr, &keyErr) && len(keyErr.Want) > 0 {
-				return errors.New("remote host key CHANGED and does not match known_hosts; aborting")
-			}
-		}
-		if expectedFP != "" {
-			if actualFP != expectedFP {
-				return fmt.Errorf("host key fingerprint mismatch: got %s, expected %s", actualFP, expectedFP)
-			}
+			hostKeyCB, err = sshclient.TrustOnFirstUseCallback(knownHostsPath, expectedFP, wrappedConfirm, true)
 		} else {
-			if confirmFn == nil {
-				return errors.New("unknown host key and no interactive confirmation callback available")
-			}
-			ok, err := confirmFn(hostname, actualFP)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return errors.New("host key not trusted by user")
-			}
+			hostKeyCB, err = knownhosts.New(knownHostsPath)
 		}
-		if err := os.MkdirAll(filepath.Dir(knownHostsPath), 0o700); err != nil {
-			return fmt.Errorf("create known_hosts directory: %w", err)
-		}
-		line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
-		needsNewline := false
-		if existingBytes, readErr := os.ReadFile(knownHostsPath); readErr == nil && len(existingBytes) > 0 && existingBytes[len(existingBytes)-1] != '\n' { // #nosec G304 -- operator known_hosts path.
-			needsNewline = true
-		}
-		f, err := os.OpenFile(knownHostsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- operator known_hosts path.
 		if err != nil {
-			return fmt.Errorf("open known_hosts: %w", err)
+			_ = rawConn.Close()
+			closeClosers()
+			return nil, err
 		}
-		defer func() { _ = f.Close() }()
-		if needsNewline {
-			if _, err = fmt.Fprintln(f); err != nil {
-				return fmt.Errorf("append known_hosts newline: %w", err)
+
+		setDeadline()
+		stopHS := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = rawConn.SetDeadline(time.Now())
+				_ = rawConn.Close()
+			case <-stopHS:
 			}
+		}()
+		sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, &ssh.ClientConfig{
+			User:              user,
+			Auth:              auth,
+			HostKeyCallback:   hostKeyCB,
+			HostKeyAlgorithms: algos,
+			Timeout:           connectTimeout,
+		})
+		close(stopHS)
+		if err != nil {
+			_ = rawConn.Close()
+			if tofu && !probe.HasEntries && expectedFP != "" {
+				if kt, ok := sshclient.IsFingerprintMismatch(err); ok {
+					if firstFPMismatch == nil {
+						firstFPMismatch = err
+					}
+					nextAlgos := sshclient.ExcludeKeyTypeAlgos(algos, kt)
+					if len(nextAlgos) > 0 {
+						excludeKeyType = kt
+						continue
+					}
+				}
+			}
+			closeClosers()
+			if firstFPMismatch != nil && sshclient.IsHostKeyAlgoMismatch(err) {
+				return nil, firstFPMismatch
+			}
+			if probe.HasEntries && sshclient.IsHostKeyAlgoMismatch(err) {
+				return nil, fmt.Errorf("remote host key type changed and no longer matches known_hosts: %w", err)
+			}
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("connection timed out after %s (connect_timeout in config.yaml): %w", connectTimeout, ctx.Err())
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, fmt.Errorf("SSH handshake timed out after %s (connect_timeout in config.yaml): %w", connectTimeout, err)
+			}
+			return nil, err
 		}
-		if _, err = fmt.Fprintln(f, line); err != nil {
-			return fmt.Errorf("append known_hosts: %w", err)
-		}
-		return nil
-	}, nil
+		_ = rawConn.SetDeadline(time.Time{})
+		return &Client{
+			sshClient:  ssh.NewClient(sshConn, chans, reqs),
+			rawConn:    rawConn,
+			closers:    closers,
+			cmdTimeout: cmdTimeout,
+		}, nil
+	}
+	closeClosers()
+	return nil, errors.New("host key negotiation exhausted retries")
 }

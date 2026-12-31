@@ -23,23 +23,25 @@ func IsPolicyError(err error) bool {
 	return errors.As(err, &pe)
 }
 
-var validPriorities = map[string]bool{
-	"emerg":   true,
-	"alert":   true,
-	"crit":    true,
-	"err":     true,
-	"warning": true,
-	"notice":  true,
-	"info":    true,
-	"debug":   true,
-	"0":       true,
-	"1":       true,
-	"2":       true,
-	"3":       true,
-	"4":       true,
-	"5":       true,
-	"6":       true,
-	"7":       true,
+var validPriorities = map[string]string{
+	"emerg":   "emerg",
+	"alert":   "alert",
+	"crit":    "crit",
+	"err":     "err",
+	"error":   "err",
+	"warning": "warning",
+	"warn":    "warning",
+	"notice":  "notice",
+	"info":    "info",
+	"debug":   "debug",
+	"0":       "0",
+	"1":       "1",
+	"2":       "2",
+	"3":       "3",
+	"4":       "4",
+	"5":       "5",
+	"6":       "6",
+	"7":       "7",
 }
 
 func ValidateHost(cfg *config.Config, alias string) (config.HostConfig, error) {
@@ -159,16 +161,22 @@ func ValidateSince(since string) error {
 }
 
 func ValidatePriority(priority string) error {
+	_, err := NormalizePriority(priority)
+	return err
+}
+
+func NormalizePriority(priority string) (string, error) {
 	if priority == "" {
-		return nil
+		return "", nil
 	}
 	if err := rejectControlChars(priority, "priority"); err != nil {
-		return err
+		return "", err
 	}
-	if !validPriorities[strings.ToLower(priority)] {
-		return &PolicyError{Msg: fmt.Sprintf("invalid priority %q", priority)}
+	norm, ok := validPriorities[strings.ToLower(priority)]
+	if !ok {
+		return "", &PolicyError{Msg: fmt.Sprintf("invalid priority %q", priority)}
 	}
-	return nil
+	return norm, nil
 }
 
 func ValidatePattern(pattern string) error {

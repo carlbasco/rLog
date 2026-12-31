@@ -3,6 +3,8 @@ package sshclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -23,44 +25,90 @@ import (
 
 const (
 	puttyKeyHeader     = "PuTTY-User-Key-File-"
-	msgRejectedInMCP   = "saved password was rejected by the server; update it with \"rlog add\" and restart your AI app"
 	msgPuttyKeyConvert = "PuTTY/WinSCP .ppk keys are not supported; export the key in OpenSSH format with PuTTYgen"
+	msgCLIAuthFailed   = "SSH authentication failed (do not retry; run \"rlog add\")"
 )
 
 var errPasswordAlreadyTried = errors.New("password already tried for this connection")
+
+type passwordState struct {
+	rejected   bool
+	incomplete int
+	failedHost string
+}
 
 type NativeRunner struct {
 	ConnectTimeout        time.Duration
 	Vault                 vault.Store
 	RejectFailedPasswords bool
 
-	mu                sync.Mutex
-	rejectedPasswords map[string]bool
+	mu       sync.Mutex
+	pwStates map[string]*passwordState
+	pwSlots  map[string]chan struct{}
 }
 
-func rejectedKey(alias, user string) string {
-	return fmt.Sprintf("%d:%s:%d:%s", len(alias), alias, len(user), user)
+func passwordLatchKey(user, secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return fmt.Sprintf("%d:%s:%s", len(user), user, hex.EncodeToString(sum[:]))
 }
 
-func (n *NativeRunner) isPasswordRejected(alias, user string) bool {
-	if !n.RejectFailedPasswords {
-		return false
+func (n *NativeRunner) getPasswordSlot(key string) chan struct{} {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.pwSlots == nil {
+		n.pwSlots = make(map[string]chan struct{})
+	}
+	ch, ok := n.pwSlots[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		n.pwSlots[key] = ch
+	}
+	return ch
+}
+
+func (n *NativeRunner) checkPasswordBlocked(key string) (string, bool) {
+	if !n.RejectFailedPasswords || key == "" {
+		return "", false
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.rejectedPasswords[rejectedKey(alias, user)]
+	st := n.pwStates[key]
+	if st == nil {
+		return "", false
+	}
+	if st.rejected {
+		return fmt.Sprintf("saved password was rejected on host %q; update it with \"rlog add\"", st.failedHost), true
+	}
+	if st.incomplete >= 2 {
+		return fmt.Sprintf("login did not finish on host %q after two attempts; check the server and update with \"rlog add\" if needed", st.failedHost), true
+	}
+	return "", false
 }
 
-func (n *NativeRunner) markPasswordRejected(alias, user string) {
-	if !n.RejectFailedPasswords {
+func (n *NativeRunner) recordPasswordOutcome(key, hostAlias string, rejected, success bool) {
+	if !n.RejectFailedPasswords || key == "" {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.rejectedPasswords == nil {
-		n.rejectedPasswords = make(map[string]bool)
+	if n.pwStates == nil {
+		n.pwStates = make(map[string]*passwordState)
 	}
-	n.rejectedPasswords[rejectedKey(alias, user)] = true
+	st := n.pwStates[key]
+	if st == nil {
+		st = &passwordState{}
+		n.pwStates[key] = st
+	}
+	switch {
+	case success:
+		st.incomplete = 0
+	case rejected:
+		st.rejected = true
+		st.failedHost = hostAlias
+	default:
+		st.incomplete++
+		st.failedHost = hostAlias
+	}
 }
 
 func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd string, maxBytes int64) (RunResult, error) {
@@ -73,10 +121,6 @@ func (n *NativeRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 }
 
 func (n *NativeRunner) OpenSession(ctx context.Context, host config.HostConfig) (Session, error) {
-	if host.UseKeyring && n.isPasswordRejected(host.Alias, host.User) {
-		return nil, &ClientError{PublicMsg: msgRejectedInMCP, AuthFailed: true}
-	}
-
 	hostKeyCallback, err := knownhosts.New(host.KnownHosts)
 	if err != nil {
 		return nil, &ClientError{PublicMsg: "SSH known_hosts could not be loaded (run \"rlog add\" to trust the host)", Err: err}
@@ -87,16 +131,16 @@ func (n *NativeRunner) OpenSession(ctx context.Context, host config.HostConfig) 
 		timeout = config.DefaultConnectTimeout
 	}
 
-	authMethods, closers, usedVaultPassword, err := buildAuthMethods(host, timeout, n.Vault)
+	authRes, err := buildAuthMethods(ctx, host, timeout, n.Vault)
 	if err != nil {
 		return nil, err
 	}
 	closeAll := func() {
-		for _, c := range closers {
+		for _, c := range authRes.conns {
 			_ = c.Close()
 		}
 	}
-	if len(authMethods) == 0 {
+	if len(authRes.methods) == 0 {
 		closeAll()
 		msg := "no SSH key or agent authentication method available (run \"rlog add\", set key_path, or start ssh-agent)"
 		if host.UseAgent && host.KeyPath == "" && !host.UseKeyring && !host.UseVaultKey {
@@ -105,11 +149,13 @@ func (n *NativeRunner) OpenSession(ctx context.Context, host config.HostConfig) 
 		return nil, &ClientError{PublicMsg: msg}
 	}
 
-	clientCfg := &ssh.ClientConfig{
-		User:            host.User,
-		Auth:            authMethods,
-		HostKeyCallback: hostKeyCallback,
-		Timeout:         timeout,
+	pwKey := ""
+	if authRes.usedVaultPassword {
+		pwKey = passwordLatchKey(host.User, authRes.vaultSecret)
+		if msg, blocked := n.checkPasswordBlocked(pwKey); blocked {
+			closeAll()
+			return nil, &ClientError{PublicMsg: msg, AuthFailed: true}
+		}
 	}
 
 	addr := net.JoinHostPort(host.Hostname, strconv.Itoa(host.Port))
@@ -117,38 +163,100 @@ func (n *NativeRunner) OpenSession(ctx context.Context, host config.HostConfig) 
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		closeAll()
+		if ctx.Err() != nil {
+			return nil, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, fmt.Sprintf("SSH connection timed out after %s (connect_timeout in config.yaml)", timeout)), Err: ctx.Err()}
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, &ClientError{PublicMsg: fmt.Sprintf("SSH connection timed out after %s (connect_timeout in config.yaml)", timeout), Err: err}
+		}
 		return nil, &ClientError{PublicMsg: "SSH connection failed", Err: err}
 	}
 
-	// Apply handshake deadline because ssh.NewClientConn ignores clientCfg.Timeout.
+	if pwKey != "" && n.RejectFailedPasswords {
+		slot := n.getPasswordSlot(pwKey)
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+		case <-ctx.Done():
+			_ = rawConn.Close()
+			closeAll()
+			return nil, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, fmt.Sprintf("SSH connection timed out after %s (connect_timeout in config.yaml)", timeout)), Err: ctx.Err()}
+		}
+		if msg, blocked := n.checkPasswordBlocked(pwKey); blocked {
+			_ = rawConn.Close()
+			closeAll()
+			return nil, &ClientError{PublicMsg: msg, AuthFailed: true}
+		}
+	}
+
+	probe, _ := ProbeKnownHosts(host.KnownHosts, addr, rawConn.RemoteAddr())
+	hostKeyAlgos := HostKeyAlgorithmsFromProbe(probe)
+
+	clientCfg := &ssh.ClientConfig{
+		User:              host.User,
+		Auth:              authRes.methods,
+		HostKeyCallback:   hostKeyCallback,
+		HostKeyAlgorithms: hostKeyAlgos,
+		Timeout:           timeout,
+	}
+
+	// Apply handshake deadline after acquiring any password slot so queue wait
+	// does not consume the handshake timeout.
 	hsDeadline := time.Now().Add(timeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(hsDeadline) {
 		hsDeadline = ctxDeadline
 	}
 	_ = rawConn.SetDeadline(hsDeadline)
 
+	stopHS := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.SetDeadline(time.Now())
+			_ = rawConn.Close()
+		case <-stopHS:
+		}
+	}()
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, clientCfg)
+	close(stopHS)
 	if err != nil {
 		_ = rawConn.Close()
 		closeAll()
-		if ctx.Err() != nil {
-			return nil, &ClientError{PublicMsg: "SSH connection timed out", Err: ctx.Err()}
+		sent := authRes.passwordSent != nil && authRes.passwordSent.Load()
+		isAuthErr := strings.Contains(err.Error(), "unable to authenticate") || errors.Is(err, errPasswordAlreadyTried)
+		if probe.HasEntries && IsHostKeyAlgoMismatch(err) {
+			return nil, &ClientError{PublicMsg: "SSH server host key type changed and no longer matches known_hosts", Err: err}
 		}
-		if strings.Contains(err.Error(), "unable to authenticate") || errors.Is(err, errPasswordAlreadyTried) {
-			if usedVaultPassword && n.RejectFailedPasswords {
-				n.markPasswordRejected(host.Alias, host.User)
-				return nil, &ClientError{PublicMsg: msgRejectedInMCP, AuthFailed: true, Err: err}
+		if sent && n.RejectFailedPasswords {
+			if isAuthErr {
+				n.recordPasswordOutcome(pwKey, host.Alias, true, false)
+				msg, _ := n.checkPasswordBlocked(pwKey)
+				return nil, &ClientError{PublicMsg: msg, AuthFailed: true, Err: err}
 			}
-			return nil, &ClientError{PublicMsg: "SSH authentication failed", AuthFailed: true, Err: err}
+			n.recordPasswordOutcome(pwKey, host.Alias, false, false)
+		}
+		if ctx.Err() != nil {
+			return nil, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, fmt.Sprintf("SSH connection timed out after %s (connect_timeout in config.yaml)", timeout)), Err: ctx.Err()}
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, &ClientError{PublicMsg: fmt.Sprintf("SSH handshake timed out after %s (connect_timeout in config.yaml)", timeout), Err: err}
+		}
+		if isAuthErr {
+			return nil, &ClientError{PublicMsg: msgCLIAuthFailed, AuthFailed: true, Err: err}
 		}
 		return nil, &ClientError{PublicMsg: "SSH authentication or handshake failed", Err: err}
+	}
+	if authRes.passwordSent != nil && authRes.passwordSent.Load() {
+		n.recordPasswordOutcome(pwKey, host.Alias, false, true)
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 
 	return &NativeSession{
 		client:  ssh.NewClient(sshConn, chans, reqs),
 		rawConn: rawConn,
-		closers: closers,
+		closers: authRes.conns,
 	}, nil
 }
 
@@ -178,9 +286,11 @@ func (s *NativeSession) Close() error {
 
 func (s *NativeSession) abortConn() {
 	s.aborted.Store(true)
-	// Set an immediate deadline and close rawConn so cancellation never blocks
-	// trying to write SIGTERM on a stalled or blackholed TCP socket.
-	_ = s.rawConn.SetDeadline(time.Now())
+	// Abort rawConn before closing channels so cancellation never stalls on CHANNEL_CLOSE.
+	if s.rawConn != nil {
+		_ = s.rawConn.SetDeadline(time.Now())
+		_ = s.rawConn.Close()
+	}
 	_ = s.Close()
 }
 
@@ -188,44 +298,69 @@ func (s *NativeSession) Run(ctx context.Context, cmd string, maxBytes int64) (Ru
 	if s.aborted.Load() {
 		return RunResult{}, &ClientError{PublicMsg: "SSH connection was closed"}
 	}
-
-	session, err := s.client.NewSession()
-	if err != nil {
-		return RunResult{}, &ClientError{PublicMsg: "SSH session creation failed", Err: err}
-	}
-	defer func() { _ = session.Close() }()
-
-	stdoutPipe, err := session.StdoutPipe()
-	if err != nil {
-		return RunResult{}, &ClientError{PublicMsg: "SSH stdout pipe failed", Err: err}
-	}
-	stderrPipe, err := session.StderrPipe()
-	if err != nil {
-		return RunResult{}, &ClientError{PublicMsg: "SSH stderr pipe failed", Err: err}
+	if ctx.Err() != nil {
+		return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
 	}
 
-	if err := session.Start(cmd); err != nil {
-		return RunResult{}, &ClientError{PublicMsg: "SSH command start failed", Err: err}
-	}
-
-	var truncAborted atomic.Bool
 	stopCancel := make(chan struct{})
+	var sessMu sync.Mutex
+	var activeSess *ssh.Session
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = session.Close()
 			s.abortConn()
+			sessMu.Lock()
+			sess := activeSess
+			sessMu.Unlock()
+			if sess != nil {
+				_ = sess.Close()
+			}
 		case <-stopCancel:
 		}
 	}()
 	defer close(stopCancel)
 
+	session, err := s.client.NewSession()
+	if err != nil {
+		if ctx.Err() != nil {
+			return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
+		}
+		return RunResult{}, &ClientError{PublicMsg: "SSH session creation failed", Err: err}
+	}
+	sessMu.Lock()
+	activeSess = session
+	sessMu.Unlock()
+	defer func() { _ = session.Close() }()
+
+	stdoutPipe, err := session.StdoutPipe()
+	if err != nil {
+		if ctx.Err() != nil {
+			return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
+		}
+		return RunResult{}, &ClientError{PublicMsg: "SSH stdout pipe failed", Err: err}
+	}
+	stderrPipe, err := session.StderrPipe()
+	if err != nil {
+		if ctx.Err() != nil {
+			return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
+		}
+		return RunResult{}, &ClientError{PublicMsg: "SSH stderr pipe failed", Err: err}
+	}
+
+	if err = session.Start(cmd); err != nil {
+		if ctx.Err() != nil {
+			return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
+		}
+		return RunResult{}, &ClientError{PublicMsg: "SSH command start failed", Err: err}
+	}
+
 	var (
-		wg        sync.WaitGroup
-		stdoutStr string
-		stderrStr string
-		truncated bool
-		stdoutErr error
+		truncAborted atomic.Bool
+		wg           sync.WaitGroup
+		stdoutStr    string
+		stderrStr    string
+		truncated    bool
+		stdoutErr    error
 	)
 	wg.Add(2)
 	go func() {
@@ -233,13 +368,13 @@ func (s *NativeSession) Run(ctx context.Context, cmd string, maxBytes int64) (Ru
 		stdoutStr, truncated, stdoutErr = readLimited(stdoutPipe, maxBytes)
 		if truncated {
 			truncAborted.Store(true)
-			_ = session.Close()
 			s.abortConn()
+			_ = session.Close()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		stderrStr = readLimitedAndDrain(stderrPipe, 8192)
+		stderrStr = readStderrHeadTail(stderrPipe, 4096, 4096)
 	}()
 
 	wg.Wait()
@@ -254,7 +389,7 @@ func (s *NativeSession) Run(ctx context.Context, cmd string, maxBytes int64) (Ru
 		}, nil
 	}
 	if ctx.Err() != nil {
-		return RunResult{}, &ClientError{PublicMsg: "remote command timed out", Err: ctx.Err()}
+		return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
 	}
 	if stdoutErr != nil {
 		return RunResult{}, &ClientError{PublicMsg: "failed reading remote stdout", Err: stdoutErr}
@@ -277,13 +412,15 @@ func (s *NativeSession) Run(ctx context.Context, cmd string, maxBytes int64) (Ru
 	return res, nil
 }
 
-func OneShotPasswordAuth(secret string) []ssh.AuthMethod {
+func OneShotPasswordAuth(secret string) ([]ssh.AuthMethod, *atomic.Bool) {
 	var tried atomic.Bool
-	return []ssh.AuthMethod{
+	sent := &atomic.Bool{}
+	methods := []ssh.AuthMethod{
 		ssh.PasswordCallback(func() (string, error) {
 			if !tried.CompareAndSwap(false, true) {
 				return "", errPasswordAlreadyTried
 			}
+			sent.Store(true)
 			return secret, nil
 		}),
 		ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
@@ -293,42 +430,54 @@ func OneShotPasswordAuth(secret string) []ssh.AuthMethod {
 			if !tried.CompareAndSwap(false, true) {
 				return nil, errPasswordAlreadyTried
 			}
+			sent.Store(true)
 			return []string{secret}, nil
 		}),
 	}
+	return methods, sent
 }
 
 func isOverrideUser(host config.HostConfig) bool {
 	return host.DefaultUser != "" && host.User != host.DefaultUser
 }
 
-func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault.Store) ([]ssh.AuthMethod, []net.Conn, bool, error) {
+type authBuildResult struct {
+	methods           []ssh.AuthMethod
+	conns             []net.Conn
+	usedVaultPassword bool
+	vaultSecret       string
+	passwordSent      *atomic.Bool
+}
+
+func buildAuthMethods(ctx context.Context, host config.HostConfig, timeout time.Duration, store vault.Store) (authBuildResult, error) {
 	var (
-		methods           []ssh.AuthMethod
-		conns             []net.Conn
-		ownSigners        []ssh.Signer
-		agentClient       agent.ExtendedAgent
-		keyNeedsAgent     bool
-		usedVaultPassword bool
+		res           authBuildResult
+		ownSigners    []ssh.Signer
+		agentClient   agent.ExtendedAgent
+		keyNeedsAgent bool
+		keyReadErr    error
 	)
 
 	if host.UseVaultKey {
 		if store == nil {
-			return nil, conns, false, &ClientError{PublicMsg: "OS vault is not configured"}
+			return res, &ClientError{PublicMsg: "OS vault is not configured"}
 		}
-		privPEM, err := store.GetKind(host.Alias, host.User, vault.KindSSHKey)
+		privPEM, err := vault.GetKindCtx(ctx, store, host.Alias, host.User, vault.KindSSHKey)
 		if err != nil {
+			if ctx.Err() != nil {
+				return res, &ClientError{PublicMsg: "OS vault timed out waiting for keychain unlock", Err: ctx.Err()}
+			}
 			if errors.Is(err, vault.ErrNotFound) && isOverrideUser(host) {
-				return nil, conns, false, &ClientError{
+				return res, &ClientError{
 					PublicMsg: fmt.Sprintf("no saved SSH key for user %q on host %q; add a separate host entry for that user", host.User, host.Alias),
 					Err:       err,
 				}
 			}
-			return nil, conns, false, &ClientError{PublicMsg: "OS vault SSH key could not be loaded (run \"rlog add --auth ssh\")", Err: err}
+			return res, &ClientError{PublicMsg: "OS vault SSH key could not be loaded (run \"rlog add --auth ssh\")", Err: err}
 		}
 		signer, err := ssh.ParsePrivateKey([]byte(privPEM))
 		if err != nil {
-			return nil, conns, false, &ClientError{PublicMsg: "OS vault SSH key could not be parsed", Err: err}
+			return res, &ClientError{PublicMsg: "OS vault SSH key could not be parsed", Err: err}
 		}
 		ownSigners = append(ownSigners, signer)
 	}
@@ -339,30 +488,44 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault
 		switch {
 		case err != nil:
 			if !host.UseAgent && !host.UseKeyring && !host.UseVaultKey {
-				return nil, conns, false, &ClientError{PublicMsg: "SSH private key could not be read", Err: err}
+				return res, &ClientError{PublicMsg: "SSH private key could not be read", Err: err}
 			}
+			keyReadErr = err
 		case bytes.HasPrefix(bytes.TrimSpace(keyBytes), []byte(puttyKeyHeader)):
-			return nil, conns, false, &ClientError{PublicMsg: msgPuttyKeyConvert}
+			return res, &ClientError{PublicMsg: msgPuttyKeyConvert}
 		default:
 			signer, parseErr := ssh.ParsePrivateKey(keyBytes)
 			if parseErr != nil {
 				var passErr *ssh.PassphraseMissingError
-				if errors.As(parseErr, &passErr) {
+				switch {
+				case errors.As(parseErr, &passErr):
 					var phrase string
 					if store != nil {
-						phrase, _ = store.GetKind(host.Alias, host.User, vault.KindPassphrase)
+						var pGetErr error
+						phrase, pGetErr = vault.GetKindCtx(ctx, store, host.Alias, host.User, vault.KindPassphrase)
+						if pGetErr != nil && ctx.Err() != nil {
+							return res, &ClientError{PublicMsg: "OS vault timed out waiting for keychain unlock", Err: ctx.Err()}
+						}
+						if phrase == "" && isOverrideUser(host) {
+							phrase, pGetErr = vault.GetKindCtx(ctx, store, host.Alias, host.DefaultUser, vault.KindPassphrase)
+							if pGetErr != nil && ctx.Err() != nil {
+								return res, &ClientError{PublicMsg: "OS vault timed out waiting for keychain unlock", Err: ctx.Err()}
+							}
+						}
 					}
 					if phrase != "" {
 						signer, parseErr = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(phrase))
 						if parseErr != nil {
-							return nil, conns, false, &ClientError{PublicMsg: "SSH key passphrase from OS vault was rejected", Err: parseErr}
+							return res, &ClientError{PublicMsg: "SSH key passphrase from OS vault was rejected", Err: parseErr}
 						}
 						ownSigners = append(ownSigners, signer)
 					} else {
 						keyNeedsAgent = true
 					}
-				} else if !host.UseAgent && !host.UseKeyring && !host.UseVaultKey {
-					return nil, conns, false, &ClientError{PublicMsg: "SSH private key could not be parsed", Err: parseErr}
+				case !host.UseAgent && !host.UseKeyring && !host.UseVaultKey:
+					return res, &ClientError{PublicMsg: "SSH private key could not be parsed", Err: parseErr}
+				default:
+					keyReadErr = parseErr
 				}
 			} else {
 				ownSigners = append(ownSigners, signer)
@@ -372,13 +535,19 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault
 
 	if host.UseAgent || keyNeedsAgent {
 		conn, err := dialAgent(timeout)
-		if err == nil {
-			conns = append(conns, conn)
+		switch {
+		case err == nil:
+			res.conns = append(res.conns, conn)
 			agentClient = agent.NewClient(conn)
-		} else if keyNeedsAgent && len(ownSigners) == 0 && !host.UseKeyring {
-			return nil, conns, false, &ClientError{
+		case keyNeedsAgent && len(ownSigners) == 0 && !host.UseKeyring:
+			return res, &ClientError{
 				PublicMsg: "SSH private key is passphrase-protected (save passphrase with \"rlog add --key\" or load it in ssh-agent)",
 				Err:       err,
+			}
+		case keyReadErr != nil && len(ownSigners) == 0 && !host.UseKeyring && !host.UseVaultKey:
+			return res, &ClientError{
+				PublicMsg: "SSH private key could not be read or parsed and ssh-agent is unavailable",
+				Err:       keyReadErr,
 			}
 		}
 	}
@@ -388,7 +557,7 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault
 	if len(ownSigners) > 0 || agentClient != nil {
 		localSigners := ownSigners
 		ag := agentClient
-		methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		res.methods = append(res.methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 			signers := append([]ssh.Signer(nil), localSigners...)
 			if ag != nil {
 				if agentKeys, err := ag.Signers(); err == nil {
@@ -401,27 +570,33 @@ func buildAuthMethods(host config.HostConfig, timeout time.Duration, store vault
 
 	if host.UseKeyring {
 		if store == nil {
-			if len(methods) == 0 {
-				return nil, conns, false, &ClientError{PublicMsg: "OS vault is not configured"}
+			if len(res.methods) == 0 {
+				return res, &ClientError{PublicMsg: "OS vault is not configured"}
 			}
 		} else {
-			secret, err := store.GetKind(host.Alias, host.User, vault.KindPassword)
+			secret, err := vault.GetKindCtx(ctx, store, host.Alias, host.User, vault.KindPassword)
 			if err != nil {
-				if len(methods) == 0 {
+				if ctx.Err() != nil {
+					return res, &ClientError{PublicMsg: "OS vault timed out waiting for keychain unlock", Err: ctx.Err()}
+				}
+				if len(res.methods) == 0 {
 					if errors.Is(err, vault.ErrNotFound) && isOverrideUser(host) {
-						return nil, conns, false, &ClientError{
+						return res, &ClientError{
 							PublicMsg: fmt.Sprintf("no saved password for user %q on host %q; add a separate host entry for that user", host.User, host.Alias),
 							Err:       err,
 						}
 					}
-					return nil, conns, false, &ClientError{PublicMsg: "OS vault credential could not be loaded (run \"rlog add\")", Err: err}
+					return res, &ClientError{PublicMsg: "OS vault credential could not be loaded (run \"rlog add\")", Err: err}
 				}
 			} else if secret != "" {
-				methods = append(methods, OneShotPasswordAuth(secret)...)
-				usedVaultPassword = true
+				pwMethods, sent := OneShotPasswordAuth(secret)
+				res.methods = append(res.methods, pwMethods...)
+				res.usedVaultPassword = true
+				res.vaultSecret = secret
+				res.passwordSent = sent
 			}
 		}
 	}
 
-	return methods, conns, usedVaultPassword, nil
+	return res, nil
 }

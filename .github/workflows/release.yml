@@ -1,15 +1,44 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to release (e.g. v0.1.0-beta.1 or v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "Releases must be triggered from refs/heads/main (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+
+      - name: Validate version and tag availability
+        run: |
+          if ! printf '%s\n' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid version format: ${VERSION} (expected vX.Y.Z or vX.Y.Z-beta.N)" >&2
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${VERSION}")" ]; then
+            echo "Tag ${VERSION} already exists on origin" >&2
+            exit 1
+          fi
+
+  test-linux:
+    needs: [validate]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -19,24 +48,57 @@ jobs:
           go-version: "1.26.x"
 
       - name: Run unit tests
-        run: go test -race ./...
+        run: go test -race -v ./...
+
+  test-windows:
+    needs: [validate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Run unit tests
+        run: go test -v ./...
+
+  release:
+    needs: [validate, test-linux, test-windows]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET_SHA: ${{ github.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
 
       - name: Build binaries
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-linux-amd64 ./cmd/rlog
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-linux-arm64 ./cmd/rlog
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-darwin-amd64 ./cmd/rlog
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-darwin-arm64 ./cmd/rlog
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-windows-amd64.exe ./cmd/rlog
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/rlog-windows-arm64.exe ./cmd/rlog
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-linux-amd64 ./cmd/rlog
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-linux-arm64 ./cmd/rlog
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-darwin-amd64 ./cmd/rlog
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-darwin-arm64 ./cmd/rlog
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-windows-amd64.exe ./cmd/rlog
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rlog-windows-arm64.exe ./cmd/rlog
 
       - name: Generate checksums
         run: |
           cd dist
           sha256sum rlog-* > checksums.txt
 
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes
+      - name: Create draft release and upload assets
+        run: |
+          args=(--draft --target "${TARGET_SHA}" --generate-notes)
+          case "${VERSION}" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "${VERSION}" "${args[@]}" dist/*
+
+      - name: Publish release
+        run: gh release edit "${VERSION}" --draft=false

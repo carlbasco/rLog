@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -31,6 +32,49 @@ type Store interface {
 	SetKind(alias, user string, kind SecretKind, secret string) error
 	DeleteKind(alias, user string, kind SecretKind) error
 	Available() error
+}
+
+func AvailableCtx(ctx context.Context, store Store) error {
+	if store == nil {
+		return errors.New("OS vault is not configured")
+	}
+	if ctx == nil {
+		return store.Available()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- store.Available()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func GetKindCtx(ctx context.Context, store Store, alias, user string, kind SecretKind) (string, error) {
+	if store == nil {
+		return "", errors.New("OS vault is not configured")
+	}
+	if ctx == nil {
+		return store.GetKind(alias, user, kind)
+	}
+	type result struct {
+		val string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := store.GetKind(alias, user, kind)
+		done <- result{val: v, err: err}
+	}()
+	select {
+	case res := <-done:
+		return res.val, res.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 type KeyringStore struct{}

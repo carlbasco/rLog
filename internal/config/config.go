@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"rlog/internal/redact"
 )
 
 const (
-	DefaultConnectTimeout = 5 * time.Second
-	DefaultCmdTimeout     = 15 * time.Second
+	DefaultConnectTimeout = 10 * time.Second
+	DefaultCmdTimeout     = 45 * time.Second
 	DefaultMaxLines       = 200
 	DefaultMaxBytes       = 65536
 	DefaultPort           = 22
@@ -23,23 +25,79 @@ const (
 
 var DefaultRedactPatterns = []string{
 	`(?i)(?P<prefix>bearer\s+)[a-z0-9\-._~+/]+=*`,
-	`(?i)(?P<prefix>(?:api[_-]?key|token|secret|password)(?:\s*=\s*|["']\s*:\s*|\s*:\s+))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&#]+|"(?:\\.|[^"\\])*$|'(?:\\.|[^'\\])*$)`,
+	`(?i)(?P<prefix>(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)\\"\s*:\s*\\")(?:[^"\\\r\n]|\\\\\\"|\\[^"\r\n])*`,
+	`(?i)(?P<prefix>[?&][a-z0-9_.-]*(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)=)[^\s"'&#]+`,
+	`(?i)(?P<prefix>(?:^|[\s(\[{,;])["']?[a-z0-9_.-]*?(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)(?:["']\s*:[ \t]*|[ \t]*=[ \t]*|[ \t]*:[ \t]+))(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
+	`(?i)(?P<prefix>(?:^|[\s(\[{,;])(?:password|passwd|pwd):)(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
+	`(?i)(?P<prefix>\bauthorization["']?\s*[:=]\s*["']?basic\s+)[a-z0-9+/=]+`,
+	`(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/@]+@`,
+	`(?i)(?P<prefix><(?:api[_-]?key|token|secret|password|passwd|pwd)>)[^<\r\n]*`,
+	`(?i)(?P<prefix>--(?:api[_-]?key|token|secret|password|passwd|pwd)[ =])(?:"[^"\r\n]*"?|'[^'\r\n]*'?|\S+)`,
 	`AKIA[0-9A-Z]{16}`,
 	`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`,
+	`(?m)(?:^[A-Za-z0-9+/=]+\r?\n)+-----END [A-Z ]*PRIVATE KEY-----`,
 }
 
 const seedConfigYAML = `# rLog configuration (no passwords or private keys stored here).
 # Use "rlog add" to onboard servers automatically.
 
 defaults:
-  connect_timeout: 5s
-  cmd_timeout: 15s
+  connect_timeout: 10s
+  cmd_timeout: 45s
   max_lines: 200
   max_bytes: 65536
   redact_secrets: true
 
 hosts: {}
 `
+
+var (
+	allowedRootKeys = map[string]bool{
+		"defaults":              true,
+		"redact_patterns":       true,
+		"extra_redact_patterns": true,
+		"profiles":              true,
+		"hosts":                 true,
+	}
+	allowedDefaultsKeys = map[string]bool{
+		"connect_timeout": true,
+		"cmd_timeout":     true,
+		"max_lines":       true,
+		"max_bytes":       true,
+		"redact_secrets":  true,
+		"audit_log":       true,
+		"allowed_paths":   true,
+	}
+	allowedProfileKeys = map[string]bool{
+		"hostname":      true,
+		"port":          true,
+		"user":          true,
+		"allowed_users": true,
+		"key_path":      true,
+		"use_agent":     true,
+		"use_keyring":   true,
+		"use_vault_key": true,
+		"known_hosts":   true,
+		"allowed_paths": true,
+		"allowed_units": true,
+	}
+	allowedHostKeys = map[string]bool{
+		"profile":        true,
+		"hostname":       true,
+		"port":           true,
+		"user":           true,
+		"allowed_users":  true,
+		"key_path":       true,
+		"use_agent":      true,
+		"use_keyring":    true,
+		"use_vault_key":  true,
+		"known_hosts":    true,
+		"use_system_ssh": true,
+		"ssh_alias":      true,
+		"allowed_paths":  true,
+		"allowed_units":  true,
+	}
+)
 
 type ConfigError struct {
 	Msg string
@@ -63,10 +121,31 @@ func IsConfigError(err error) bool {
 }
 
 type Config struct {
-	Defaults       Defaults                 `yaml:"defaults"`
-	RedactPatterns []string                 `yaml:"redact_patterns,omitempty"`
-	Profiles       map[string]ProfileConfig `yaml:"profiles,omitempty"`
-	Hosts          map[string]HostConfig    `yaml:"hosts"`
+	Defaults            Defaults                 `yaml:"defaults"`
+	RedactPatterns      []string                 `yaml:"redact_patterns,omitempty"`
+	ExtraRedactPatterns []string                 `yaml:"extra_redact_patterns,omitempty"`
+	Profiles            map[string]ProfileConfig `yaml:"profiles,omitempty"`
+	Hosts               map[string]HostConfig    `yaml:"hosts"`
+
+	customRedactPatterns bool
+}
+
+func (c *Config) RedactPatternSources() []redact.PatternSource {
+	if !c.Defaults.RedactEnabled() {
+		return nil
+	}
+	mainSrc := "built-in"
+	if c.customRedactPatterns {
+		mainSrc = "redact_patterns"
+	}
+	out := make([]redact.PatternSource, 0, len(c.RedactPatterns)+len(c.ExtraRedactPatterns))
+	for _, p := range c.RedactPatterns {
+		out = append(out, redact.PatternSource{Pattern: p, Source: mainSrc})
+	}
+	for _, p := range c.ExtraRedactPatterns {
+		out = append(out, redact.PatternSource{Pattern: p, Source: "extra_redact_patterns"})
+	}
+	return out
 }
 
 type Defaults struct {
@@ -121,6 +200,23 @@ type HostConfig struct {
 	useAgentSet    bool
 	useKeyringSet  bool
 	useVaultKeySet bool
+	keyPathSet     bool
+}
+
+type HostPatch struct {
+	Hostname     *string
+	Port         *int
+	User         *string
+	AllowedUsers *[]string
+	KeyPath      *string
+	UseAgent     *bool
+	UseKeyring   *bool
+	UseVaultKey  *bool
+	KnownHosts   *string
+	UseSystemSSH *bool
+	SSHAlias     *string
+	AllowedPaths *[]string
+	AllowedUnits *[]string
 }
 
 // ResolvePath lookup order:
@@ -165,21 +261,54 @@ func Load(cfgPath string) (*Config, error) {
 }
 
 func Parse(data []byte) (*Config, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, &ConfigError{Msg: "invalid YAML", Err: err}
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return nil, &ConfigError{Msg: "config YAML is empty"}
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, &ConfigError{Msg: "expected YAML mapping at root of config"}
+	}
+	if err := validateKnownKeys(root, allowedRootKeys, "config", true, nil); err != nil {
+		return nil, err
+	}
+	if defNode := findResolvedMapValue(root, "defaults"); defNode != nil && defNode.Kind != yaml.ScalarNode {
+		if err := validateKnownKeys(defNode, allowedDefaultsKeys, "defaults", false, nil); err != nil {
+			return nil, err
+		}
+	}
+	if profsNode := findResolvedMapValue(root, "profiles"); profsNode != nil && profsNode.Kind != yaml.ScalarNode {
+		if err := validateMapChildrenKnownKeys(profsNode, allowedProfileKeys, "profile"); err != nil {
+			return nil, err
+		}
+	}
+	if hostsNode := findResolvedMapValue(root, "hosts"); hostsNode != nil && hostsNode.Kind != yaml.ScalarNode {
+		if err := validateMapChildrenKnownKeys(hostsNode, allowedHostKeys, "host"); err != nil {
+			return nil, err
+		}
+	}
+
 	var raw struct {
-		Defaults       Defaults                 `yaml:"defaults"`
-		RedactPatterns []string                 `yaml:"redact_patterns"`
-		Profiles       map[string]ProfileConfig `yaml:"profiles"`
-		Hosts          map[string]yaml.Node     `yaml:"hosts"`
+		Defaults            Defaults                 `yaml:"defaults"`
+		RedactPatterns      []string                 `yaml:"redact_patterns"`
+		ExtraRedactPatterns []string                 `yaml:"extra_redact_patterns"`
+		Profiles            map[string]ProfileConfig `yaml:"profiles"`
+		Hosts               map[string]yaml.Node     `yaml:"hosts"`
 	}
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return nil, &ConfigError{Msg: "invalid YAML", Err: err}
 	}
 
 	cfg := Config{
-		Defaults:       raw.Defaults,
-		RedactPatterns: raw.RedactPatterns,
-		Profiles:       raw.Profiles,
-		Hosts:          make(map[string]HostConfig, len(raw.Hosts)),
+		Defaults:             raw.Defaults,
+		RedactPatterns:       raw.RedactPatterns,
+		ExtraRedactPatterns:  raw.ExtraRedactPatterns,
+		Profiles:             raw.Profiles,
+		Hosts:                make(map[string]HostConfig, len(raw.Hosts)),
+		customRedactPatterns: len(raw.RedactPatterns) > 0,
 	}
 	for name, node := range raw.Hosts {
 		var h HostConfig
@@ -187,15 +316,10 @@ func Parse(data []byte) (*Config, error) {
 			return nil, &ConfigError{Msg: fmt.Sprintf("invalid host %q", name), Err: err}
 		}
 		h.Alias = name
-		if nodeHasKey(&node, "use_agent") {
-			h.useAgentSet = true
-		}
-		if nodeHasKey(&node, "use_keyring") {
-			h.useKeyringSet = true
-		}
-		if nodeHasKey(&node, "use_vault_key") {
-			h.useVaultKeySet = true
-		}
+		h.useAgentSet = nodeHasKey(&node, "use_agent")
+		h.useKeyringSet = nodeHasKey(&node, "use_keyring")
+		h.useVaultKeySet = nodeHasKey(&node, "use_vault_key")
+		h.keyPathSet = nodeHasKey(&node, "key_path")
 		cfg.Hosts[name] = h
 	}
 
@@ -214,16 +338,147 @@ func Parse(data []byte) (*Config, error) {
 	return &cfg, nil
 }
 
-func nodeHasKey(m *yaml.Node, key string) bool {
-	if m.Kind != yaml.MappingNode {
-		return false
+func validateMapChildrenKnownKeys(m *yaml.Node, allowed map[string]bool, kind string) error {
+	resolved := resolveAlias(m, nil)
+	if resolved == nil || resolved.Kind != yaml.MappingNode {
+		return nil
 	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return true
+	visited := make(map[*yaml.Node]bool)
+	return walkMappingEntries(resolved, visited, func(k, v *yaml.Node) error {
+		return validateKnownKeys(v, allowed, fmt.Sprintf("%s %q", kind, k.Value), false, nil)
+	})
+}
+
+func validateKnownKeys(node *yaml.Node, allowed map[string]bool, scope string, allowXPrefix bool, visited map[*yaml.Node]bool) error {
+	node = resolveAlias(node, visited)
+	if node == nil || node.Kind == yaml.ScalarNode {
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return &ConfigError{Msg: fmt.Sprintf("expected YAML mapping for %s", scope)}
+	}
+	if visited == nil {
+		visited = make(map[*yaml.Node]bool)
+	}
+	if visited[node] {
+		return nil
+	}
+	visited[node] = true
+
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keyNode := node.Content[i]
+		valNode := node.Content[i+1]
+		if keyNode.Value == "<<" {
+			if err := walkMergeNode(valNode, visited, func(merged *yaml.Node) error {
+				return validateKnownKeys(merged, allowed, scope, allowXPrefix, visited)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if allowXPrefix && strings.HasPrefix(keyNode.Value, "x-") {
+			continue
+		}
+		if !allowed[keyNode.Value] {
+			return &ConfigError{Msg: fmt.Sprintf("unknown key %q in %s", keyNode.Value, scope)}
 		}
 	}
-	return false
+	return nil
+}
+
+func resolveAlias(n *yaml.Node, visited map[*yaml.Node]bool) *yaml.Node {
+	seen := 0
+	for n != nil && n.Kind == yaml.AliasNode {
+		if visited != nil && visited[n] {
+			return nil
+		}
+		seen++
+		if seen > 64 {
+			return nil
+		}
+		n = n.Alias
+	}
+	return n
+}
+
+func walkMergeNode(val *yaml.Node, visited map[*yaml.Node]bool, fn func(*yaml.Node) error) error {
+	switch val.Kind {
+	case yaml.AliasNode:
+		if target := resolveAlias(val, visited); target != nil {
+			return fn(target)
+		}
+	case yaml.MappingNode:
+		return fn(val)
+	case yaml.SequenceNode:
+		for _, item := range val.Content {
+			if target := resolveAlias(item, visited); target != nil {
+				if err := fn(target); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func walkMappingEntries(m *yaml.Node, visited map[*yaml.Node]bool, fn func(k, v *yaml.Node) error) error {
+	m = resolveAlias(m, visited)
+	if m == nil || m.Kind != yaml.MappingNode || visited[m] {
+		return nil
+	}
+	visited[m] = true
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := m.Content[i]
+		v := m.Content[i+1]
+		if k.Value == "<<" {
+			if err := walkMergeNode(v, visited, func(merged *yaml.Node) error {
+				return walkMappingEntries(merged, visited, fn)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fn(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func findResolvedMapValue(m *yaml.Node, key string) *yaml.Node {
+	return findResolvedMapValueVisited(m, key, make(map[*yaml.Node]bool))
+}
+
+func findResolvedMapValueVisited(m *yaml.Node, key string, visited map[*yaml.Node]bool) *yaml.Node {
+	m = resolveAlias(m, visited)
+	if m == nil || m.Kind != yaml.MappingNode || visited[m] {
+		return nil
+	}
+	visited[m] = true
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return resolveAlias(m.Content[i+1], visited)
+		}
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == "<<" {
+			var found *yaml.Node
+			_ = walkMergeNode(m.Content[i+1], visited, func(merged *yaml.Node) error {
+				if found == nil {
+					found = findResolvedMapValueVisited(merged, key, visited)
+				}
+				return nil
+			})
+			if found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+func nodeHasKey(m *yaml.Node, key string) bool {
+	return findResolvedMapValueVisited(m, key, make(map[*yaml.Node]bool)) != nil
 }
 
 func (c *Config) applyProfiles() error {
@@ -247,7 +502,7 @@ func (c *Config) applyProfiles() error {
 		if len(h.AllowedUsers) == 0 && len(prof.AllowedUsers) > 0 {
 			h.AllowedUsers = append([]string(nil), prof.AllowedUsers...)
 		}
-		if h.KeyPath == "" && prof.KeyPath != "" {
+		if !h.keyPathSet && h.KeyPath == "" && prof.KeyPath != "" {
 			h.KeyPath = prof.KeyPath
 		}
 		if !h.useAgentSet && prof.UseAgent != nil {
@@ -370,22 +625,8 @@ func ValidateHostEntry(name string, h HostConfig) error {
 		return &ConfigError{Msg: fmt.Sprintf("host %q must specify at least one allowed_paths entry", name)}
 	}
 	for _, p := range h.AllowedPaths {
-		if err := checkControlChars(p); err != nil {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry with control character", name)}
-		}
-		if !strings.HasPrefix(p, "/") {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has non-absolute allowed_paths entry %q", name, p)}
-		}
-		if strings.Contains(p, "*") {
-			return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry %q containing '*' (use directory prefixes like /var/log instead)", name, p)}
-		}
-		for _, seg := range strings.Split(p, "/") {
-			if seg == ".." {
-				return &ConfigError{Msg: fmt.Sprintf("host %q has allowed_paths entry %q containing '..'", name, p)}
-			}
-		}
-		if path.Clean(p) == "/" {
-			return &ConfigError{Msg: fmt.Sprintf("host %q cannot set allowed_paths to root \"/\"", name)}
+		if err := validateAllowedPath(name, p); err != nil {
+			return err
 		}
 	}
 	for _, u := range h.AllowedUnits {
@@ -514,7 +755,32 @@ func LoadRawHost(cfgPath, alias string) (HostConfig, bool, error) {
 		return HostConfig{}, false, &ConfigError{Msg: fmt.Sprintf("invalid host %q", alias), Err: err}
 	}
 	h.Alias = alias
+	h.useAgentSet = nodeHasKey(node, "use_agent")
+	h.useKeyringSet = nodeHasKey(node, "use_keyring")
+	h.useVaultKeySet = nodeHasKey(node, "use_vault_key")
+	h.keyPathSet = nodeHasKey(node, "key_path")
 	return h, true, nil
+}
+
+func FindCaseInsensitiveAlias(cfgPath, alias string) (string, bool, error) {
+	doc, err := loadYAMLDoc(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	hostsNode := findMapValue(doc.Content[0], "hosts")
+	if hostsNode == nil || hostsNode.Kind != yaml.MappingNode {
+		return "", false, nil
+	}
+	for i := 0; i+1 < len(hostsNode.Content); i += 2 {
+		existing := hostsNode.Content[i].Value
+		if existing != alias && strings.EqualFold(existing, alias) {
+			return existing, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func HostExists(cfgPath, alias string) bool {
@@ -529,8 +795,140 @@ func HostExists(cfgPath, alias string) bool {
 	return findMapValue(hostsNode, alias) != nil
 }
 
-// UpsertHost edits cfgPath using yaml.Node AST so comments and untouched host
-// entries (including explicit `use_agent: false` overrides) are preserved.
+func ValidatePatchHost(cfgPath, alias string, patch HostPatch) error {
+	doc, err := buildPatchedDoc(cfgPath, alias, patch)
+	if err != nil {
+		return err
+	}
+	return validateEncodedDoc(doc)
+}
+
+func PatchHost(cfgPath, alias string, patch HostPatch) error {
+	doc, err := buildPatchedDoc(cfgPath, alias, patch)
+	if err != nil {
+		return err
+	}
+	if err = validateEncodedDoc(doc); err != nil {
+		return err
+	}
+	return writeYAMLDoc(cfgPath, doc)
+}
+
+func buildPatchedDoc(cfgPath, alias string, patch HostPatch) (*yaml.Node, error) {
+	doc, err := loadOrSeedYAMLDoc(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	root := doc.Content[0]
+	hostsNode := ensureMapKey(root, "hosts")
+	existing := findMapValue(hostsNode, alias)
+	var hostNode *yaml.Node
+	if existing != nil {
+		if existing.Kind == yaml.AliasNode {
+			return nil, &ConfigError{Msg: fmt.Sprintf("host %q is a YAML alias; edit %s directly", alias, cfgPath)}
+		}
+		if existing.Kind != yaml.MappingNode {
+			return nil, &ConfigError{Msg: fmt.Sprintf("host %q must be a YAML mapping", alias)}
+		}
+		existing.Style = 0
+		hostNode = existing
+	} else {
+		hostNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapValue(hostsNode, alias, hostNode)
+	}
+	applyHostPatch(hostNode, patch)
+	return doc, nil
+}
+
+func applyHostPatch(hostNode *yaml.Node, patch HostPatch) {
+	if patch.Hostname != nil {
+		setMapValue(hostNode, "hostname", scalarNode("!!str", *patch.Hostname))
+	}
+	if patch.Port != nil {
+		setMapValue(hostNode, "port", scalarNode("!!int", fmt.Sprintf("%d", *patch.Port)))
+	}
+	if patch.User != nil {
+		setMapValue(hostNode, "user", scalarNode("!!str", *patch.User))
+	}
+	if patch.AllowedUsers != nil {
+		setMapValue(hostNode, "allowed_users", stringSeqNode(*patch.AllowedUsers))
+	}
+	if patch.KeyPath != nil {
+		setMapValue(hostNode, "key_path", scalarNode("!!str", *patch.KeyPath))
+	}
+	if patch.UseAgent != nil {
+		setMapValue(hostNode, "use_agent", boolNode(*patch.UseAgent))
+	}
+	if patch.UseKeyring != nil {
+		setMapValue(hostNode, "use_keyring", boolNode(*patch.UseKeyring))
+	}
+	if patch.UseVaultKey != nil {
+		setMapValue(hostNode, "use_vault_key", boolNode(*patch.UseVaultKey))
+	}
+	if patch.KnownHosts != nil {
+		setMapValue(hostNode, "known_hosts", scalarNode("!!str", *patch.KnownHosts))
+	}
+	if patch.UseSystemSSH != nil {
+		setMapValue(hostNode, "use_system_ssh", boolNode(*patch.UseSystemSSH))
+	}
+	if patch.SSHAlias != nil {
+		setMapValue(hostNode, "ssh_alias", scalarNode("!!str", *patch.SSHAlias))
+	}
+	if patch.AllowedPaths != nil {
+		setMapValue(hostNode, "allowed_paths", stringSeqNode(*patch.AllowedPaths))
+	}
+	if patch.AllowedUnits != nil {
+		if len(*patch.AllowedUnits) == 0 {
+			deleteMapKey(hostNode, "allowed_units")
+		} else {
+			setMapValue(hostNode, "allowed_units", stringSeqNode(*patch.AllowedUnits))
+		}
+	}
+}
+
+func scalarNode(tag, value string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value}
+}
+
+func boolNode(v bool) *yaml.Node {
+	if v {
+		return scalarNode("!!bool", "true")
+	}
+	return scalarNode("!!bool", "false")
+}
+
+func stringSeqNode(items []string) *yaml.Node {
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, item := range items {
+		seq.Content = append(seq.Content, scalarNode("!!str", item))
+	}
+	return seq
+}
+
+func encodeDoc(doc *yaml.Node) ([]byte, error) {
+	var buf strings.Builder
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return nil, &ConfigError{Msg: "cannot encode config YAML", Err: err}
+	}
+	if err := enc.Close(); err != nil {
+		return nil, &ConfigError{Msg: "cannot finalize config YAML", Err: err}
+	}
+	return []byte(buf.String()), nil
+}
+
+func validateEncodedDoc(doc *yaml.Node) error {
+	data, err := encodeDoc(doc)
+	if err != nil {
+		return err
+	}
+	if _, err = Parse(data); err != nil {
+		return fmt.Errorf("resulting config.yaml would be invalid: %w", err)
+	}
+	return nil
+}
+
 func UpsertHost(cfgPath, alias string, host HostConfig) error {
 	if err := ValidateHostEntry(alias, host); err != nil {
 		return err
@@ -548,21 +946,46 @@ func UpsertHost(cfgPath, alias string, host HostConfig) error {
 	}
 	setMapValue(hostsNode, alias, &hostNode)
 
+	if err = validateEncodedDoc(doc); err != nil {
+		return err
+	}
 	return writeYAMLDoc(cfgPath, doc)
 }
 
+func ValidateRemoveHost(cfgPath, alias string) error {
+	doc, _, err := buildRemovedDoc(cfgPath, alias)
+	if err != nil {
+		return err
+	}
+	return validateEncodedDoc(doc)
+}
+
 func RemoveHost(cfgPath, alias string) (HostConfig, error) {
-	doc, err := loadYAMLDoc(cfgPath)
+	doc, removed, err := buildRemovedDoc(cfgPath, alias)
 	if err != nil {
 		return HostConfig{}, err
 	}
+	if err = validateEncodedDoc(doc); err != nil {
+		return HostConfig{}, err
+	}
+	if err = writeYAMLDoc(cfgPath, doc); err != nil {
+		return HostConfig{}, err
+	}
+	return removed, nil
+}
+
+func buildRemovedDoc(cfgPath, alias string) (*yaml.Node, HostConfig, error) {
+	doc, err := loadYAMLDoc(cfgPath)
+	if err != nil {
+		return nil, HostConfig{}, err
+	}
 	hostsNode := findMapValue(doc.Content[0], "hosts")
 	if hostsNode == nil || hostsNode.Kind != yaml.MappingNode {
-		return HostConfig{}, &ConfigError{Msg: fmt.Sprintf("host %q not found in %s", alias, cfgPath)}
+		return nil, HostConfig{}, &ConfigError{Msg: fmt.Sprintf("host %q not found in %s", alias, cfgPath)}
 	}
 	idx := findMapKeyIndex(hostsNode, alias)
 	if idx < 0 {
-		return HostConfig{}, &ConfigError{Msg: fmt.Sprintf("host %q not found in %s", alias, cfgPath)}
+		return nil, HostConfig{}, &ConfigError{Msg: fmt.Sprintf("host %q not found in %s", alias, cfgPath)}
 	}
 	var removed HostConfig
 	if err = hostsNode.Content[idx+1].Decode(&removed); err != nil {
@@ -570,11 +993,7 @@ func RemoveHost(cfgPath, alias string) (HostConfig, error) {
 	}
 	removed.Alias = alias
 	hostsNode.Content = append(hostsNode.Content[:idx], hostsNode.Content[idx+2:]...)
-
-	if err = writeYAMLDoc(cfgPath, doc); err != nil {
-		return HostConfig{}, err
-	}
-	return removed, nil
+	return doc, removed, nil
 }
 
 func loadOrSeedYAMLDoc(cfgPath string) (*yaml.Node, error) {
@@ -613,21 +1032,75 @@ func loadYAMLDoc(cfgPath string) (*yaml.Node, error) {
 	return &doc, nil
 }
 
+func resolveConfigWriteTarget(cfgPath string) (string, error) {
+	fi, err := os.Lstat(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfgPath, nil
+		}
+		return "", &ConfigError{Msg: fmt.Sprintf("cannot stat %s", cfgPath), Err: err}
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return cfgPath, nil
+	}
+	resolved, evalErr := filepath.EvalSymlinks(cfgPath)
+	if evalErr == nil {
+		return resolved, nil
+	}
+	if !errors.Is(evalErr, os.ErrNotExist) {
+		return "", &ConfigError{Msg: fmt.Sprintf("cannot resolve symlink %s", cfgPath), Err: evalErr}
+	}
+	linkTarget, readErr := os.Readlink(cfgPath)
+	if readErr != nil {
+		return "", &ConfigError{Msg: fmt.Sprintf("cannot read symlink %s", cfgPath), Err: readErr}
+	}
+	if !filepath.IsAbs(linkTarget) {
+		linkTarget = filepath.Join(filepath.Dir(cfgPath), linkTarget)
+	}
+	return filepath.Clean(linkTarget), nil
+}
+
 func writeYAMLDoc(cfgPath string, doc *yaml.Node) error {
-	var buf strings.Builder
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(doc); err != nil {
-		return &ConfigError{Msg: "cannot encode config YAML", Err: err}
+	data, err := encodeDoc(doc)
+	if err != nil {
+		return err
 	}
-	if err := enc.Close(); err != nil {
-		return &ConfigError{Msg: "cannot finalize config YAML", Err: err}
+	targetPath, err := resolveConfigWriteTarget(cfgPath)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+	dir := filepath.Dir(targetPath)
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return &ConfigError{Msg: "cannot create config directory", Err: err}
 	}
-	if err := os.WriteFile(cfgPath, []byte(buf.String()), 0o600); err != nil {
-		return &ConfigError{Msg: fmt.Sprintf("cannot write %s", cfgPath), Err: err}
+	tmp, err := os.CreateTemp(dir, ".rlog-config-*.tmp")
+	if err != nil {
+		return &ConfigError{Msg: fmt.Sprintf("cannot create temp file in %s", dir), Err: err}
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err = tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return &ConfigError{Msg: "cannot set config temp file permissions", Err: err}
+	}
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return &ConfigError{Msg: fmt.Sprintf("cannot write temp config %s", tmpPath), Err: err}
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return &ConfigError{Msg: fmt.Sprintf("cannot sync temp config %s", tmpPath), Err: err}
+	}
+	if err = tmp.Close(); err != nil {
+		cleanup()
+		return &ConfigError{Msg: fmt.Sprintf("cannot close temp config %s", tmpPath), Err: err}
+	}
+	if err = os.Rename(tmpPath, targetPath); err != nil {
+		cleanup()
+		return &ConfigError{Msg: fmt.Sprintf("cannot replace %s (another program may have it open); original file kept", targetPath), Err: err}
 	}
 	return nil
 }
@@ -647,6 +1120,12 @@ func findMapValue(m *yaml.Node, key string) *yaml.Node {
 		return nil
 	}
 	return m.Content[idx+1]
+}
+
+func deleteMapKey(m *yaml.Node, key string) {
+	if idx := findMapKeyIndex(m, key); idx >= 0 {
+		m.Content = append(m.Content[:idx], m.Content[idx+2:]...)
+	}
 }
 
 func ensureMapKey(m *yaml.Node, key string) *yaml.Node {

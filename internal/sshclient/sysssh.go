@@ -27,7 +27,6 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		connectSecs = 1
 	}
 
-	// Derive a child context so we can kill the ssh subprocess immediately on truncation.
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	defer cmdCancel()
 
@@ -36,6 +35,7 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",
 		"-o", "PermitLocalCommand=no",
+		"-o", "LogLevel=ERROR",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", connectSecs),
 		"-T",
 	}
@@ -78,7 +78,7 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 	}()
 	go func() {
 		defer wg.Done()
-		stderrStr = readLimitedAndDrain(stderrPipe, 8192)
+		stderrStr = readStderrHeadTail(stderrPipe, 4096, 4096)
 	}()
 
 	wg.Wait()
@@ -93,7 +93,7 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 		}, nil
 	}
 	if ctx.Err() != nil {
-		return RunResult{}, &ClientError{PublicMsg: "remote command timed out", Err: ctx.Err()}
+		return RunResult{}, &ClientError{PublicMsg: FormatTimeoutMsg(ctx, "remote command timed out"), Err: ctx.Err()}
 	}
 	if stdoutErr != nil {
 		return RunResult{}, &ClientError{PublicMsg: "failed reading remote stdout", Err: stdoutErr}
@@ -108,6 +108,9 @@ func (s *SysSSHRunner) Run(ctx context.Context, host config.HostConfig, cmd stri
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
+			if exitErr.ExitCode() == 255 {
+				return RunResult{}, &ClientError{PublicMsg: "SSH connection failed", Err: exitErr}
+			}
 			res.ExitCode = exitErr.ExitCode()
 			return res, nil
 		}

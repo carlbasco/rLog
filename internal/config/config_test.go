@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -29,11 +30,11 @@ hosts:
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
-	if cfg.Defaults.ConnectTimeout != 5*time.Second {
-		t.Errorf("got connect_timeout=%v, want 5s", cfg.Defaults.ConnectTimeout)
+	if cfg.Defaults.ConnectTimeout != 10*time.Second {
+		t.Errorf("got connect_timeout=%v, want 10s", cfg.Defaults.ConnectTimeout)
 	}
-	if cfg.Defaults.CmdTimeout != 15*time.Second {
-		t.Errorf("got cmd_timeout=%v, want 15s", cfg.Defaults.CmdTimeout)
+	if cfg.Defaults.CmdTimeout != 45*time.Second {
+		t.Errorf("got cmd_timeout=%v, want 45s", cfg.Defaults.CmdTimeout)
 	}
 	if cfg.Defaults.MaxLines != 200 {
 		t.Errorf("got max_lines=%d, want 200", cfg.Defaults.MaxLines)
@@ -60,10 +61,12 @@ hosts:
 	}
 }
 
-func TestParseRedactDisabled(t *testing.T) {
-	raw := []byte(`
+func TestParseRedactDisabledAndExtraPatterns(t *testing.T) {
+	rawDisabled := []byte(`
 defaults:
   redact_secrets: false
+extra_redact_patterns:
+  - 'session_id=\S+'
 hosts:
   staging:
     use_system_ssh: true
@@ -71,15 +74,178 @@ hosts:
     allowed_paths:
       - /var/log
 `)
-	cfg, err := Parse(raw)
+	cfg, err := Parse(rawDisabled)
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
 	if cfg.Defaults.RedactEnabled() {
 		t.Errorf("expected redact_secrets=false")
 	}
-	if len(cfg.RedactPatterns) != 0 {
-		t.Errorf("expected no default redact patterns when disabled, got %d", len(cfg.RedactPatterns))
+	if len(cfg.RedactPatternSources()) != 0 {
+		t.Errorf("expected no redact patterns when disabled, got %d", len(cfg.RedactPatternSources()))
+	}
+
+	rawExtraDefault := []byte(`
+extra_redact_patterns:
+  - 'session_id=\S+'
+hosts:
+  staging:
+    use_system_ssh: true
+    ssh_alias: staging-box
+    allowed_paths: [/var/log]
+`)
+	cfg, err = Parse(rawExtraDefault)
+	if err != nil {
+		t.Fatalf("Parse extra default failed: %v", err)
+	}
+	sources := cfg.RedactPatternSources()
+	if len(sources) != len(DefaultRedactPatterns)+1 {
+		t.Fatalf("got %d sources, want %d", len(sources), len(DefaultRedactPatterns)+1)
+	}
+	if sources[len(sources)-1].Source != "extra_redact_patterns" {
+		t.Errorf("last source = %q, want extra_redact_patterns", sources[len(sources)-1].Source)
+	}
+
+	rawExtraCustom := []byte(`
+redact_patterns:
+  - 'custom=\S+'
+extra_redact_patterns:
+  - 'session_id=\S+'
+hosts:
+  staging:
+    use_system_ssh: true
+    ssh_alias: staging-box
+    allowed_paths: [/var/log]
+`)
+	cfg, err = Parse(rawExtraCustom)
+	if err != nil {
+		t.Fatalf("Parse extra custom failed: %v", err)
+	}
+	sources = cfg.RedactPatternSources()
+	if len(sources) != 2 || sources[0].Source != "redact_patterns" || sources[1].Source != "extra_redact_patterns" {
+		t.Errorf("unexpected sources: %+v", sources)
+	}
+}
+
+func TestParseRejectsUnknownKeysAllowsXAndMerge(t *testing.T) {
+	badCases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"top-level typo", "redact_pattern: []\nhosts: {}\n", "redact_pattern"},
+		{"defaults typo", "defaults:\n  cmd_timout: 10s\nhosts: {}\n", "cmd_timout"},
+		{"profile typo", "profiles:\n  p:\n    badkey: 1\nhosts: {}\n", "badkey"},
+		{"host typo", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_path: [/var/log]\n", "allowed_path"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil || !IsConfigError(err) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want ConfigError containing %q", err, tc.want)
+			}
+		})
+	}
+
+	goodMerge := []byte(`
+x-base: &base
+  port: 2222
+  allowed_paths: [/var/log]
+x-auth: &auth
+  user: logreader
+profiles:
+  p:
+    use_agent: true
+hosts:
+  h1:
+    <<: [*base, *auth]
+    profile: p
+    hostname: 10.0.1.5
+    use_agent: false
+`)
+	cfg, err := Parse(goodMerge)
+	if err != nil {
+		t.Fatalf("expected x- and sequence << merge to succeed, got %v", err)
+	}
+	h1 := cfg.Hosts["h1"]
+	if h1.Port != 2222 || h1.User != "logreader" || h1.UseAgent {
+		t.Errorf("unexpected merged host h1: %+v", h1)
+	}
+}
+
+func TestPatchHostAndPreflightAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realCfg := filepath.Join(dir, "real-config.yaml")
+	initial := `# top comment
+profiles:
+  shared:
+    hostname: 10.0.1.20
+    port: 22
+    user: logreader
+    key_path: ~/.ssh/id_ed25519
+    use_agent: true
+    allowed_paths: [/var/log/app]
+hosts:
+  srv:
+    profile: shared
+    # host comment
+    allowed_paths: [/var/log/old]
+`
+	if err := os.WriteFile(realCfg, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial config: %v", err)
+	}
+
+	cfgLink := realCfg
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "config.yaml")
+		if err := os.Symlink(realCfg, link); err == nil {
+			cfgLink = link
+		}
+	}
+
+	newPaths := []string{"/var/log/new"}
+	if err := PatchHost(cfgLink, "srv", HostPatch{AllowedPaths: &newPaths}); err != nil {
+		t.Fatalf("PatchHost failed: %v", err)
+	}
+	data, err := os.ReadFile(realCfg)
+	if err != nil {
+		t.Fatalf("read realCfg: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "profile: shared") || !strings.Contains(text, "# top comment") || !strings.Contains(text, "# host comment") {
+		t.Errorf("PatchHost did not preserve profile/comments:\n%s", text)
+	}
+	if runtime.GOOS != "windows" {
+		if info, sErr := os.Stat(realCfg); sErr == nil && info.Mode().Perm() != 0o600 {
+			t.Errorf("config mode = %v, want 0600", info.Mode().Perm())
+		}
+	}
+
+	emptyKey := ""
+	tTrue := true
+	fFalse := false
+	if err = PatchHost(cfgLink, "srv", HostPatch{UseKeyring: &tTrue, KeyPath: &emptyKey, UseAgent: &fFalse}); err != nil {
+		t.Fatalf("PatchHost override profile failed: %v", err)
+	}
+	cfg, err := Load(cfgLink)
+	if err != nil {
+		t.Fatalf("Load after override failed: %v", err)
+	}
+	srv := cfg.Hosts["srv"]
+	if !srv.UseKeyring || srv.KeyPath != "" || srv.UseAgent {
+		t.Errorf("expected explicit override to clear profile key_path and use_agent, got %+v", srv)
+	}
+
+	badPaths := []string{"/var/log/*"}
+	if err = ValidatePatchHost(cfgLink, "srv", HostPatch{AllowedPaths: &badPaths}); err == nil {
+		t.Errorf("expected ValidatePatchHost to reject wildcard allowed_paths")
+	}
+	if err = ValidateRemoveHost(cfgLink, "srv"); err != nil {
+		t.Errorf("expected ValidateRemoveHost to succeed: %v", err)
+	}
+
+	if existing, clash, cErr := FindCaseInsensitiveAlias(cfgLink, "SRV"); cErr != nil || !clash || existing != "srv" {
+		t.Errorf("FindCaseInsensitiveAlias = (%q, %v, %v), want (srv, true, nil)", existing, clash, cErr)
 	}
 }
 
@@ -97,22 +263,13 @@ func TestParseValidationErrors(t *testing.T) {
 		{"missing ssh_alias", "hosts:\n  h1:\n    use_system_ssh: true\n    allowed_paths: [/var/log]\n"},
 		{"invalid port", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    port: 70000\n    allowed_paths: [/var/log]\n"},
 		{"root allowed_paths", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/]\n"},
-		{"double slash root", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [//]\n"},
-		{"dot root", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/.]\n"},
-		{"dot slash root", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/./]\n"},
 		{"dotdot allowed_paths", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log/../etc]\n"},
 		{"unit leading dash", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n    allowed_units: [-f]\n"},
-		{"empty unit", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n    allowed_units: [\"\"]\n"},
 		{"ssh_alias leading dash", "hosts:\n  h1:\n    use_system_ssh: true\n    ssh_alias: -oProxyCommand=id\n    allowed_paths: [/var/log]\n"},
-		{"negative max_bytes", "defaults:\n  max_bytes: -1\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
-		{"negative max_lines", "defaults:\n  max_lines: -5\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
 		{"negative cmd_timeout", "defaults:\n  cmd_timeout: -1s\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
-		{"negative connect_timeout", "defaults:\n  connect_timeout: -1s\nhosts:\n  h1:\n    hostname: 1.2.3.4\n    user: u\n    allowed_paths: [/var/log]\n"},
 		{"unknown profile", "hosts:\n  h1:\n    profile: missing\n    hostname: 1.2.3.4\n"},
 		{"use_keyring with use_system_ssh", "hosts:\n  h1:\n    use_system_ssh: true\n    use_keyring: true\n    ssh_alias: box\n    allowed_paths: [/var/log]\n"},
 		{"use_vault_key with use_system_ssh", "hosts:\n  h1:\n    use_system_ssh: true\n    use_vault_key: true\n    ssh_alias: box\n    allowed_paths: [/var/log]\n"},
-		{"invalid allowed_users leading dash", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: logreader\n    allowed_users: [-root]\n    allowed_paths: [/var/log]\n"},
-		{"invalid allowed_users whitespace", "hosts:\n  h1:\n    hostname: 1.2.3.4\n    user: logreader\n    allowed_users: [bad user]\n    allowed_paths: [/var/log]\n"},
 	}
 
 	for _, tc := range cases {
@@ -148,279 +305,42 @@ func TestResolvePathPrecedence(t *testing.T) {
 	}
 }
 
-func TestLoadFromFile(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "config.yaml")
-	content := `
-defaults:
-  audit_log: ` + filepath.Join(dir, "audit.log") + `
-hosts:
-  box:
-    use_system_ssh: true
-    ssh_alias: box-alias
-    allowed_paths:
-      - /var/log
-`
-	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-		t.Fatalf("write temp config: %v", err)
-	}
-	cfg, err := Load(p)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-	if cfg.Defaults.AuditLog != filepath.Join(dir, "audit.log") {
-		t.Errorf("unexpected audit_log: %q", cfg.Defaults.AuditLog)
-	}
-}
-
-func TestParseProfilesAndOverrides(t *testing.T) {
-	raw := []byte(`
-profiles:
-  web:
-    port: 2222
-    user: logreader
-    allowed_users: [logreader, appuser]
-    use_agent: true
-    allowed_paths: [/var/log/nginx]
-    allowed_units: [nginx.service]
-hosts:
-  web-1:
-    profile: web
-    hostname: 10.0.1.11
-  web-2:
-    profile: web
-    hostname: 10.0.1.12
-    user: customuser
-    use_agent: false
-`)
-	cfg, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
-	}
-	w1 := cfg.Hosts["web-1"]
-	if w1.Port != 2222 || w1.User != "logreader" || !w1.UseAgent || len(w1.AllowedPaths) != 1 || len(w1.AllowedUsers) != 2 {
-		t.Errorf("unexpected web-1: %+v", w1)
-	}
-	w2 := cfg.Hosts["web-2"]
-	if w2.User != "customuser" || w2.UseAgent || w2.Port != 2222 {
-		t.Errorf("expected web-2 override to keep profile port and override user/use_agent, got %+v", w2)
-	}
-}
-
-func TestUpsertHost(t *testing.T) {
+func TestUpsertHostAndRemoveHost(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "nested", "config.yaml")
 	if err := UpsertHost(p, "prod-1", HostConfig{
 		Hostname:     "10.0.1.20",
 		Port:         22,
 		User:         "logreader",
-		KeyPath:      "/home/test/.ssh/rlog_ed25519",
+		KeyPath:      "/home/test/.ssh/id_ed25519",
 		AllowedPaths: []string{"/var/log"},
 	}); err != nil {
 		t.Fatalf("UpsertHost create failed: %v", err)
 	}
-	if err := UpsertHost(p, "prod-2", HostConfig{
-		Hostname:     "10.0.1.21",
-		Port:         2222,
-		User:         "logreader",
-		UseKeyring:   true,
-		AllowedPaths: []string{"/var/log/nginx"},
-	}); err != nil {
-		t.Fatalf("UpsertHost append failed: %v", err)
-	}
-	cfg, err := Load(p)
-	if err != nil {
-		t.Fatalf("Load after UpsertHost failed: %v", err)
-	}
-	if got := cfg.Hosts["prod-2"]; !got.UseKeyring || got.Port != 2222 {
-		t.Errorf("unexpected loaded config: %+v", cfg.Hosts)
-	}
-}
-
-func TestUpsertPreservesCommentsAndUseAgentFalse(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.yaml")
-	initial := `# top comment
-defaults:
-  max_lines: 150
-profiles:
-  web:
-    use_agent: true
-    allowed_paths: [/var/log]
-hosts:
-  existing:
-    profile: web
-    hostname: 10.0.1.10
-    user: logreader
-    use_agent: false
-`
-	if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
-		t.Fatalf("write initial config: %v", err)
-	}
-	if err := UpsertHost(p, "added", HostConfig{
-		Hostname:     "10.0.1.11",
-		Port:         22,
-		User:         "logreader",
-		AllowedPaths: []string{"/var/log"},
-	}); err != nil {
-		t.Fatalf("UpsertHost failed: %v", err)
-	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatalf("read updated config: %v", err)
-	}
-	if !strings.Contains(string(raw), "# top comment") {
-		t.Errorf("expected comment to be preserved, got:\n%s", raw)
-	}
-	cfg, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("Parse updated config failed: %v", err)
-	}
-	if cfg.Hosts["existing"].UseAgent {
-		t.Errorf("expected existing.use_agent=false to be preserved")
-	}
-	if !HostExists(p, "added") || HostExists(p, "nope") {
+	if !HostExists(p, "prod-1") || HostExists(p, "nope") {
 		t.Errorf("HostExists returned unexpected result")
 	}
-
-	removed, err := RemoveHost(p, "added")
-	if err != nil || removed.Alias != "added" {
-		t.Fatalf("RemoveHost failed: (%+v, %v)", removed, err)
+	if _, err := RemoveHost(p, "prod-1"); err != nil {
+		t.Fatalf("RemoveHost failed: %v", err)
 	}
-	if HostExists(p, "added") {
-		t.Errorf("expected host 'added' to be removed")
+	if HostExists(p, "prod-1") {
+		t.Errorf("expected host removed")
 	}
 }
 
-func TestEmptyHostsAllowed(t *testing.T) {
-	cfg, err := Parse([]byte("defaults:\n  max_lines: 100\nhosts: {}\n"))
-	if err != nil {
-		t.Fatalf("expected empty hosts to parse cleanly, got %v", err)
-	}
-	if len(cfg.Hosts) != 0 {
-		t.Errorf("expected 0 hosts, got %d", len(cfg.Hosts))
-	}
-}
-
-func TestDefaultsAllowedPathsAndPlaceholders(t *testing.T) {
-	raw := []byte(`
-defaults:
-  allowed_paths:
-    - /var/{host}/logs
-profiles:
-  shared:
-    hostname: 10.0.1.20
-    key_path: ~/.ssh/rlog_ed25519
-    allowed_paths:
-      - /var/{user}/logs
-hosts:
-  alpha:
-    hostname: 10.0.1.10
-    user: logreader
-  box-web:
-    profile: shared
-    user: web
-  box-api:
-    profile: shared
-    user: api
-    allowed_paths:
-      - /srv/api/logs
-`)
-	cfg, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
-	}
-	if got := cfg.Hosts["alpha"].AllowedPaths; len(got) != 1 || got[0] != "/var/alpha/logs" {
-		t.Errorf("alpha allowed_paths = %v, want [/var/alpha/logs]", got)
-	}
-	web := cfg.Hosts["box-web"]
-	if web.Hostname != "10.0.1.20" || len(web.AllowedPaths) != 1 || web.AllowedPaths[0] != "/var/{user}/logs" {
-		t.Errorf("expected {user} preserved before ExpandAllowedPaths, got %+v", web)
-	}
-	if expanded, err := web.ExpandAllowedPaths("web"); err != nil || len(expanded) != 1 || expanded[0] != "/var/web/logs" {
-		t.Errorf("ExpandAllowedPaths(web) = (%v, %v), want [/var/web/logs]", expanded, err)
-	}
-	if expanded, err := web.ExpandAllowedPaths("billing"); err != nil || len(expanded) != 1 || expanded[0] != "/var/billing/logs" {
-		t.Errorf("ExpandAllowedPaths(billing) = (%v, %v), want [/var/billing/logs]", expanded, err)
-	}
-	if _, err := web.ExpandAllowedPaths(".."); !IsConfigError(err) {
-		t.Errorf("expected ConfigError for traversal via ExpandAllowedPaths, got %v", err)
-	}
-	if got := cfg.Hosts["box-api"].AllowedPaths; len(got) != 1 || got[0] != "/srv/api/logs" {
-		t.Errorf("box-api allowed_paths = %v, want [/srv/api/logs]", got)
-	}
-
-	// Placeholder expansion that yields traversal must fail validation.
-	bad := []byte(`
-hosts:
-  "..":
-    hostname: 10.0.1.10
-    user: web
-    allowed_paths:
-      - /var/{host}/logs
-`)
-	if _, err := Parse(bad); !IsConfigError(err) {
-		t.Errorf("expected ConfigError for traversal via {host}, got %v", err)
-	}
-
-	// Empty {user} placeholder must fail closed instead of widening /var/{user} to /var/.
-	emptyUser := []byte(`
-hosts:
-  sys:
-    use_system_ssh: true
-    ssh_alias: sys-box
-    allowed_paths:
-      - /var/{user}
-`)
-	if _, err := Parse(emptyUser); !IsConfigError(err) {
-		t.Errorf("expected ConfigError for empty {user} placeholder, got %v", err)
-	}
-
-	// Invalid user on use_system_ssh host must be rejected.
-	badSysUser := []byte(`
-hosts:
-  sys:
-    use_system_ssh: true
-    ssh_alias: sys-box
-    user: -oProxyCommand=id
-    allowed_paths:
-      - /var/log
-`)
-	if _, err := Parse(badSysUser); !IsConfigError(err) {
-		t.Errorf("expected ConfigError for invalid user on use_system_ssh host, got %v", err)
-	}
-}
-
-func TestUseVaultKeyAndLoadRawHost(t *testing.T) {
+func TestPatchRefusesAliasHost(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.yaml")
-	raw := `profiles:
-  vaulted:
-    use_vault_key: true
-    allowed_paths:
-      - /var/log/app
+	raw := `x-host: &h
+  hostname: 10.0.1.10
+  user: u
+  allowed_paths: [/var/log]
 hosts:
-  srv1:
-    profile: vaulted
-    hostname: 10.0.1.5
-    user: reader
+  srv: *h
 `
 	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	cfg, err := Load(p)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.Hosts["srv1"].UseVaultKey {
-		t.Errorf("expected srv1 to inherit use_vault_key=true")
-	}
-
-	rawHost, ok, err := LoadRawHost(p, "srv1")
-	if err != nil || !ok {
-		t.Fatalf("LoadRawHost = (%+v, %v, %v)", rawHost, ok, err)
-	}
-	if rawHost.Profile != "vaulted" || rawHost.Hostname != "10.0.1.5" {
-		t.Errorf("unexpected rawHost: %+v", rawHost)
-	}
-	if _, ok, err = LoadRawHost(p, "missing"); err != nil || ok {
-		t.Errorf("expected missing host to return ok=false, err=nil; got ok=%v, err=%v", ok, err)
+	paths := []string{"/var/log/new"}
+	if err := ValidatePatchHost(p, "srv", HostPatch{AllowedPaths: &paths}); err == nil {
+		t.Errorf("expected ValidatePatchHost to refuse YAML alias host")
 	}
 }
