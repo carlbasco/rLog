@@ -327,6 +327,74 @@ func TestUpsertHostAndRemoveHost(t *testing.T) {
 	}
 }
 
+func TestAllowedUnitsExplicitEmptyOverridesProfile(t *testing.T) {
+	const base = `profiles:
+  shared:
+    hostname: server.example.test
+    user: logreader
+    allowed_paths: [/var/log/app]
+    allowed_units: [nginx.service]
+hosts:
+  prod:
+    profile: shared
+`
+	cases := []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{name: "omitted inherits", want: "nginx.service"},
+		{name: "explicit empty denies", field: "    allowed_units: []\n"},
+		{name: "explicit list overrides", field: "    allowed_units: [billing.service]\n", want: "billing.service"},
+		{name: "merged empty denies", field: "    <<: {allowed_units: []}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(base + tc.field))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			units := cfg.Hosts["prod"].AllowedUnits
+			if tc.want == "" {
+				if len(units) != 0 {
+					t.Fatalf("explicit empty allowlist inherited service access: %v", units)
+				}
+			} else if len(units) != 1 || units[0] != tc.want {
+				t.Fatalf("allowed units = %v, want [%s]", units, tc.want)
+			}
+		})
+	}
+
+	t.Run("patch clear survives reload", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte(base+"    allowed_units: [billing.service]\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		empty := []string{}
+		if err := PatchHost(cfgPath, "prod", HostPatch{AllowedUnits: &empty}); err != nil {
+			t.Fatalf("PatchHost: %v", err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if units := cfg.Hosts["prod"].AllowedUnits; len(units) != 0 {
+			t.Fatalf("cleared allowlist restored profile service access: %v", units)
+		}
+		raw, exists, err := LoadRawHost(cfgPath, "prod")
+		if err != nil || !exists || raw.Profile != "shared" {
+			t.Fatalf("host profile was not preserved: (%+v, %t, %v)", raw, exists, err)
+		}
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("read config: %v", err)
+		}
+		if !strings.Contains(string(data), "allowed_units: []") {
+			t.Fatalf("clearing must persist an explicit empty sequence:\n%s", data)
+		}
+	})
+}
+
 func TestPatchRefusesAliasHost(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.yaml")
 	raw := `x-host: &h

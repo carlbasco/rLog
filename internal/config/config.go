@@ -23,12 +23,14 @@ const (
 	EnvConfigPath         = "RLOG_CONFIG"
 )
 
+// DefaultRedactPatterns preserve numeric grep match/context prefixes while masking
+// secret fields, including fields at the start of subsequent output lines.
 var DefaultRedactPatterns = []string{
 	`(?i)(?P<prefix>bearer\s+)[a-z0-9\-._~+/]+=*`,
 	`(?i)(?P<prefix>(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)\\"\s*:\s*\\")(?:[^"\\\r\n]|\\\\\\"|\\[^"\r\n])*`,
 	`(?i)(?P<prefix>[?&][a-z0-9_.-]*(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)=)[^\s"'&#]+`,
-	`(?i)(?P<prefix>(?:^|[\s(\[{,;])["']?[a-z0-9_.-]*?(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)(?:["']\s*:[ \t]*|[ \t]*=[ \t]*|[ \t]*:[ \t]+))(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
-	`(?i)(?P<prefix>(?:^|[\s(\[{,;])(?:password|passwd|pwd):)(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
+	`(?im)(?P<prefix>(?:^|[\s(\[{,;]|(?:^|:)[0-9]+[:-])["']?[a-z0-9_.-]*?(?:api[_-]?key|token|secret(?:[_-]?access)?(?:[_-]?key)?|password|passwd|pwd)(?:["']\s*:[ \t]*|[ \t]*=[ \t]*|[ \t]*:[ \t]+))(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
+	`(?im)(?P<prefix>(?:^|[\s(\[{,;]|(?:^|:)[0-9]+[:-])(?:password|passwd|pwd):)(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s"']+)`,
 	`(?i)(?P<prefix>\bauthorization["']?\s*[:=]\s*["']?basic\s+)[a-z0-9+/=]+`,
 	`(?i)(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/@]+@`,
 	`(?i)(?P<prefix><(?:api[_-]?key|token|secret|password|passwd|pwd)>)[^<\r\n]*`,
@@ -197,10 +199,11 @@ type HostConfig struct {
 	AllowedPaths []string `yaml:"allowed_paths,omitempty"`
 	AllowedUnits []string `yaml:"allowed_units,omitempty"`
 
-	useAgentSet    bool
-	useKeyringSet  bool
-	useVaultKeySet bool
-	keyPathSet     bool
+	useAgentSet     bool
+	useKeyringSet   bool
+	useVaultKeySet  bool
+	keyPathSet      bool
+	allowedUnitsSet bool
 }
 
 type HostPatch struct {
@@ -320,6 +323,7 @@ func Parse(data []byte) (*Config, error) {
 		h.useKeyringSet = nodeHasKey(&node, "use_keyring")
 		h.useVaultKeySet = nodeHasKey(&node, "use_vault_key")
 		h.keyPathSet = nodeHasKey(&node, "key_path")
+		h.allowedUnitsSet = nodeHasKey(&node, "allowed_units")
 		cfg.Hosts[name] = h
 	}
 
@@ -520,7 +524,7 @@ func (c *Config) applyProfiles() error {
 		if len(h.AllowedPaths) == 0 && len(prof.AllowedPaths) > 0 {
 			h.AllowedPaths = append([]string(nil), prof.AllowedPaths...)
 		}
-		if len(h.AllowedUnits) == 0 && len(prof.AllowedUnits) > 0 {
+		if !h.allowedUnitsSet && len(h.AllowedUnits) == 0 && len(prof.AllowedUnits) > 0 {
 			h.AllowedUnits = append([]string(nil), prof.AllowedUnits...)
 		}
 		c.Hosts[name] = h
@@ -878,11 +882,8 @@ func applyHostPatch(hostNode *yaml.Node, patch HostPatch) {
 		setMapValue(hostNode, "allowed_paths", stringSeqNode(*patch.AllowedPaths))
 	}
 	if patch.AllowedUnits != nil {
-		if len(*patch.AllowedUnits) == 0 {
-			deleteMapKey(hostNode, "allowed_units")
-		} else {
-			setMapValue(hostNode, "allowed_units", stringSeqNode(*patch.AllowedUnits))
-		}
+		// Keep an explicit empty sequence so clearing units does not restore a profile's allowlist.
+		setMapValue(hostNode, "allowed_units", stringSeqNode(*patch.AllowedUnits))
 	}
 }
 
@@ -1120,12 +1121,6 @@ func findMapValue(m *yaml.Node, key string) *yaml.Node {
 		return nil
 	}
 	return m.Content[idx+1]
-}
-
-func deleteMapKey(m *yaml.Node, key string) {
-	if idx := findMapKeyIndex(m, key); idx >= 0 {
-		m.Content = append(m.Content[:idx], m.Content[idx+2:]...)
-	}
 }
 
 func ensureMapKey(m *yaml.Node, key string) *yaml.Node {

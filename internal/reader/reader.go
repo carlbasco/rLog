@@ -1133,14 +1133,21 @@ func dropLeadingLinesToFit(lines []string, maxBytes int64) string {
 
 func trimGrepFirst(content string, maxMatches, ctxLines int) (string, bool) {
 	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	// Count before trimming: a later match may follow a separator or more context
+	// than we retain, so the output loop alone cannot detect omitted matches.
+	totalMatches := 0
+	for _, line := range lines {
+		if isGrepMatchLine(line) {
+			totalMatches++
+		}
+	}
 	var out []string
 	matches := 0
-	hitLimit := false
+	hitLimit := totalMatches > maxMatches
 	trailingLeft := 0
 	for _, line := range lines {
 		if matches >= maxMatches {
 			if isGrepMatchLine(line) {
-				hitLimit = true
 				break
 			}
 			if line == "--" || trailingLeft <= 0 {
