@@ -11,6 +11,10 @@ import (
 
 const windowsAgentPipe = `\\.\pipe\openssh-ssh-agent`
 
-func dialAgent(timeout time.Duration) (net.Conn, error) {
+func DialAgent(timeout time.Duration) (net.Conn, error) {
 	return winio.DialPipe(windowsAgentPipe, &timeout)
+}
+
+func dialAgent(timeout time.Duration) (net.Conn, error) {
+	return DialAgent(timeout)
 }

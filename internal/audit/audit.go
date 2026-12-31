@@ -12,8 +12,10 @@ type Entry struct {
 	Time       string `json:"time"`
 	Mode       string `json:"mode"`
 	Host       string `json:"host"`
+	User       string `json:"user,omitempty"`
 	Op         string `json:"op"`
 	Target     string `json:"target,omitempty"`
+	Pattern    string `json:"pattern,omitempty"`
 	Bytes      int    `json:"bytes"`
 	Truncated  bool   `json:"truncated"`
 	OK         bool   `json:"ok"`

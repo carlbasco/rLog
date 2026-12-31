@@ -120,10 +120,54 @@ func readLimited(r io.Reader, maxBytes int64) (content string, truncated bool, e
 	return string(data), false, err
 }
 
-// readLimitedAndDrain reads up to maxBytes bytes and discards any remaining data
-// so noisy stderr never blocks Wait() on a full pipe buffer.
-func readLimitedAndDrain(r io.Reader, maxBytes int64) string {
-	data, _ := io.ReadAll(io.LimitReader(r, maxBytes))
-	_, _ = io.Copy(io.Discard, r)
-	return string(data)
+// readStderrHeadTail keeps the first headMax and last tailMax bytes without
+// duplicating bytes for 4-8 KB inputs, inserting a newline if middle bytes were dropped.
+func readStderrHeadTail(r io.Reader, headMax, tailMax int64) string {
+	head, _ := io.ReadAll(io.LimitReader(r, headMax))
+	if int64(len(head)) < headMax || tailMax <= 0 {
+		_, _ = io.Copy(io.Discard, r)
+		return string(head)
+	}
+	buf := make([]byte, 4096)
+	tail := make([]byte, 0, tailMax)
+	var totalAfterHead int64
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			totalAfterHead += int64(n)
+			chunk := buf[:n]
+			if int64(len(chunk)) >= tailMax {
+				tail = append(tail[:0], chunk[int64(len(chunk))-tailMax:]...)
+			} else {
+				overflow := int64(len(tail)) + int64(len(chunk)) - tailMax
+				if overflow > 0 {
+					tail = append(tail[:0], tail[overflow:]...)
+				}
+				tail = append(tail, chunk...)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if len(tail) == 0 {
+		return string(head)
+	}
+	if totalAfterHead <= tailMax {
+		return string(head) + string(tail)
+	}
+	return string(head) + "\n" + string(tail)
+}
+
+func FormatTimeoutMsg(ctx context.Context, fallbackLabel string) string {
+	if label, ok := ctx.Value(timeoutLabelKey{}).(string); ok && label != "" {
+		return label
+	}
+	return fallbackLabel
+}
+
+type timeoutLabelKey struct{}
+
+func WithTimeoutLabel(ctx context.Context, label string) context.Context {
+	return context.WithValue(ctx, timeoutLabelKey{}, label)
 }

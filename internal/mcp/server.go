@@ -43,7 +43,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_hosts",
-		Description: "List configured allowlisted SSH hosts, allowed_paths, and allowed_units.",
+		Description: "List configured allowlisted SSH hosts, allowed_paths (with {user} filled in for the default user), and allowed_units.",
 		Annotations: readOnlyAnnotations("List Hosts"),
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
 		return jsonOK(r.Hosts()), nil, nil
@@ -51,7 +51,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_logs",
-		Description: "List files inside an allowlisted remote log directory.",
+		Description: "List files inside an allowlisted remote log directory newest-first with type, size, and timestamp (default 100 entries, max 1000).",
 		Annotations: readOnlyAnnotations("List Logs"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.ListRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.List(ctx, in)
@@ -63,7 +63,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "tail_log",
-		Description: "Read the last N lines of an allowlisted remote log file.",
+		Description: "Read the last N lines of an allowlisted remote log file (.gz supported; capped at max_lines and max_bytes, keeping the newest end).",
 		Annotations: readOnlyAnnotations("Tail Log"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.TailRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Tail(ctx, in)
@@ -75,7 +75,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "head_log",
-		Description: "Read the first N lines of an allowlisted remote log file.",
+		Description: "Read the first N lines of an allowlisted remote log file (.gz supported; capped at max_lines and max_bytes).",
 		Annotations: readOnlyAnnotations("Head Log"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.HeadRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Head(ctx, in)
@@ -87,7 +87,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read_log",
-		Description: "Read a bounded 1-indexed line range from an allowlisted remote log file.",
+		Description: "Read a bounded 1-indexed line range from an allowlisted remote log file (.gz supported; capped at max_lines and max_bytes).",
 		Annotations: readOnlyAnnotations("Read Log"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.ReadRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Read(ctx, in)
@@ -99,7 +99,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "grep_log",
-		Description: "Search an allowlisted remote log file or directory (.gz uses zgrep automatically). Supports glob, latest, and max_files (newest first, default 10).",
+		Description: "Search an allowlisted remote log file or directory (non-recursive; .gz uses zgrep). Extended regex (\\d is not supported, use [0-9]). For text with symbols such as foo(bar), use fixed_strings. Limits: max_matches default 50 (max 500), max_files default 10 (max 50, newest first), context max 5.",
 		Annotations: readOnlyAnnotations("Grep Log"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.GrepRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Grep(ctx, in)
@@ -111,7 +111,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read_journal",
-		Description: "Read journalctl output for an allowlisted systemd unit.",
+		Description: "Read journalctl output for an allowlisted systemd unit (capped at max_lines and max_bytes, keeping the newest end). Accepts error/warn priority aliases.",
 		Annotations: readOnlyAnnotations("Read Journal"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.JournalRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Journal(ctx, in)
@@ -123,7 +123,7 @@ func NewServer(r *reader.Reader) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "server_status",
-		Description: "Read basic server health (uptime, local disk usage via df -h -l, and memory via free -h).",
+		Description: "Read basic server health (uptime, local disk usage via df -h -l, and memory via free -h). Reports partial failures in notes.",
 		Annotations: readOnlyAnnotations("Server Status"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in reader.StatusRequest) (*mcp.CallToolResult, any, error) {
 		res, err := r.Status(ctx, in)
@@ -167,15 +167,15 @@ func jsonOK(v any) *mcp.CallToolResult {
 // known_hosts paths, internal IPs, or stack traces).
 func toolError(err error) *mcp.CallToolResult {
 	var msg string
-	switch {
-	case policy.IsPolicyError(err), reader.IsRemoteError(err):
-		msg = err.Error()
-	case errors.Is(err, context.DeadlineExceeded):
-		msg = "remote command timed out"
-	default:
-		if pub, ok := sshclient.PublicMessage(err); ok {
-			msg = pub
-		} else {
+	if pub, ok := sshclient.PublicMessage(err); ok {
+		msg = pub
+	} else {
+		switch {
+		case policy.IsPolicyError(err), reader.IsRemoteError(err):
+			msg = err.Error()
+		case errors.Is(err, context.DeadlineExceeded):
+			msg = "remote command timed out"
+		default:
 			msg = "remote operation failed"
 		}
 	}

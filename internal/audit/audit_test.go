@@ -14,8 +14,10 @@ func TestLoggerWritesJSONL(t *testing.T) {
 	err := l.Log(Entry{
 		Mode:       "cli",
 		Host:       "prod-api",
-		Op:         "tail",
+		User:       "logreader",
+		Op:         "grep",
 		Target:     "/var/log/nginx/error.log",
+		Pattern:    "ERROR|password=[REDACTED]",
 		Bytes:      128,
 		Truncated:  false,
 		OK:         true,
@@ -37,7 +39,7 @@ func TestLoggerWritesJSONL(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
 		t.Fatalf("unmarshal audit entry: %v", err)
 	}
-	if got.Host != "prod-api" || got.Op != "tail" || !got.OK || got.Time == "" {
+	if got.Host != "prod-api" || got.User != "logreader" || got.Op != "grep" || got.Pattern != "ERROR|password=[REDACTED]" || !got.OK || got.Time == "" {
 		t.Errorf("unexpected audit entry: %+v", got)
 	}
 }

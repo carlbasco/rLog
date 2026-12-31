@@ -27,7 +27,10 @@ func (s *stubRunner) Run(_ context.Context, _ config.HostConfig, cmd string, _ i
 	if strings.HasPrefix(cmd, "realpath") {
 		return sshclient.RunResult{Stdout: "/var/log/nginx/error.log\n"}, nil
 	}
-	return sshclient.RunResult{Stdout: "2026-12-30 ERROR disk full\n"}, nil
+	if strings.HasPrefix(cmd, "test -f") {
+		return sshclient.RunResult{ExitCode: 0}, nil
+	}
+	return sshclient.RunResult{Stdout: "2026-12-30 ERROR disk full\n", Stderr: "\nrlog-exit:0\n"}, nil
 }
 
 func newTestMCPReader(t *testing.T) *reader.Reader {
@@ -79,7 +82,6 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 	}
 	defer clientSession.Close()
 
-	// 1. Verify tools/list returns all 9 read-only tools.
 	listRes, err := clientSession.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
@@ -105,6 +107,9 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 		if tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 			t.Errorf("tool %q expected DestructiveHint=false", tool.Name)
 		}
+		if tool.Name == "grep_log" && !strings.Contains(tool.Description, "non-recursive") {
+			t.Errorf("grep_log description missing non-recursive note: %q", tool.Description)
+		}
 	}
 	for name, seen := range wantTools {
 		if !seen {
@@ -112,7 +117,6 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 		}
 	}
 
-	// 2. Call tail_log successfully.
 	callRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "tail_log",
 		Arguments: map[string]any{
@@ -139,7 +143,6 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 		t.Errorf("unexpected ReadResult: %+v", rr)
 	}
 
-	// 3. Policy violation returns isError: true.
 	errRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "tail_log",
 		Arguments: map[string]any{
@@ -154,29 +157,27 @@ func TestMCPServerListAndCallTools(t *testing.T) {
 		t.Fatalf("expected isError=true for disallowed path")
 	}
 
-	// 4. Non-policy SSH errors must not leak local paths or internal IPs.
 	sanitized := toolError(&sshclient.ClientError{
 		PublicMsg: "SSH connection failed",
 		Err:       errors.New("dial tcp 10.0.1.99:22 /home/user/.ssh/id_ed25519"),
 	})
-	if !sanitized.IsError {
-		t.Fatalf("expected isError=true")
-	}
 	st, ok := sanitized.Content[0].(*mcp.TextContent)
-	if !ok {
-		t.Fatalf("expected TextContent")
-	}
-	if strings.Contains(st.Text, "10.0.1.99") || strings.Contains(st.Text, "id_ed25519") {
-		t.Errorf("toolError leaked sensitive info: %q", st.Text)
+	if !ok || !sanitized.IsError || strings.Contains(st.Text, "10.0.1.99") || strings.Contains(st.Text, "id_ed25519") {
+		t.Errorf("toolError leaked sensitive info: %+v", sanitized.Content)
 	}
 
-	// 5. Sanitized RemoteError (e.g. file not found) is surfaced for AI agents.
-	remRes := toolError(&reader.RemoteError{Msg: "tail failed (exit 1): No such file or directory"})
-	if !remRes.IsError {
-		t.Fatalf("expected isError=true for RemoteError")
+	timeoutRes := toolError(&sshclient.ClientError{
+		PublicMsg: "timed out after 45s (cmd_timeout in config.yaml); try a narrower search",
+		Err:       context.DeadlineExceeded,
+	})
+	tt, ok := timeoutRes.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(tt.Text, "cmd_timeout") {
+		t.Errorf("expected specific cmd_timeout message to surface before generic deadline error, got %+v", timeoutRes.Content)
 	}
+
+	remRes := toolError(&reader.RemoteError{Msg: "tail failed (exit 1): No such file or directory"})
 	rt, ok := remRes.Content[0].(*mcp.TextContent)
-	if !ok || !strings.Contains(rt.Text, "No such file or directory") {
+	if !ok || !remRes.IsError || !strings.Contains(rt.Text, "No such file or directory") {
 		t.Errorf("expected RemoteError message to surface, got %+v", remRes.Content)
 	}
 }
